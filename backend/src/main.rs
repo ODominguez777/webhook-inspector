@@ -1,3 +1,5 @@
+mod capture;
+
 use axum::{Router, routing::get};
 use tokio::net::TcpListener;
 
@@ -17,7 +19,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let pool = sqlx::PgPool::connect(&database_url).await?;
     let result: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&pool).await?;
     println!("PostgreSQL check returned {result}");
-    let app = Router::new().route("/health", get(health));
+
+    let store = capture::postgres::PostgresCaptureStore::new(pool);
+    let app = Router::new()
+        .route("/health", get(health))
+        .merge(capture::http::routes(store));
     let listener = TcpListener::bind("127.0.0.1:3001").await?;
 
     println!("Listening on http://127.0.0.1:3001");
