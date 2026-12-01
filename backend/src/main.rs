@@ -1,8 +1,18 @@
 use axum::{Router, routing::get};
 use tokio::net::TcpListener;
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    match dotenvy::from_path(".env") {
+        Ok(()) => {}
+        Err(error) if error.not_found() => {}
+        Err(_) => return Err("Could not load the local .env file".into()),
+    }
+
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let database_url = std::env::var("DATABASE_URL")?;
     let pool = sqlx::PgPool::connect(&database_url).await?;
     let result: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&pool).await?;
