@@ -1,0 +1,15 @@
+glob_matcher: doublestar
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: rust-format
+      glob: ["backend/**/*.rs", "backend/**/Cargo.toml", "rust-toolchain.toml"]
+      run: just fmt-check
+    - name: staged-secrets
+      run: gitleaks git --staged --redact .
+
+pre-push:
+  jobs:
+    - name: architecture
+      run: just architecture
