@@ -9,3 +9,5 @@ workspace = true
 
 [dependencies]
 bytes = "1"
+time.workspace = true
+uuid.workspace = true

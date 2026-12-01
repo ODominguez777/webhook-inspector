@@ -18,6 +18,12 @@ just dev
 
 The local server listens on `127.0.0.1:3001`. Check `GET /health` after startup. `POST /webhooks/{ingest_key}` requires a matching row in `webhook_endpoints` and accepts up to 2 MiB in the current implementation. The basic workspace test suite and static checks run without a live database.
 
+### Operator event list
+
+Run `just migrate` to apply the index for recent events. Set `OPERATOR_API_TOKEN` to a randomly generated 64-character hexadecimal token in the ignored backend `.env` or process environment. The event list is disabled when the variable is absent. A malformed configured token causes a startup error.
+
+Send the token in the `Authorization: Bearer <token>` header to `GET /api/events`. The response contains the latest 50 event summaries, ordered by most recent capture time and then event ID. Each summary includes a redacted path and the current `capture_only` state. Keep the token server-side and use HTTPS if a deployment exposes this API through a reverse proxy.
+
 ## Commands and merge checks
 
 | Command | Purpose |
