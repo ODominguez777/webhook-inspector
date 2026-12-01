@@ -1516,16 +1516,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "webhook-inspector"
+name = "webhook-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+]
+
+[[package]]
+name = "webhook-infra"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde_json",
+ "sqlx",
+ "webhook-core",
+]
+
+[[package]]
+name = "webhook-server"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64",
- "bytes",
  "dotenvy",
- "serde_json",
  "sqlx",
  "tokio",
+ "webhook-core",
+ "webhook-infra",
 ]
 
 [[package]]

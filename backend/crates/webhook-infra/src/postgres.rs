@@ -2,15 +2,15 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
 use sqlx::{PgPool, types::Json};
 
-use super::{CaptureStore, CapturedRequest, StoreError};
+use webhook_core::capture::{CaptureStore, CapturedRequest, StoreError};
 
 #[derive(Clone)]
-pub(crate) struct PostgresCaptureStore {
+pub struct PostgresCaptureStore {
     pool: PgPool,
 }
 
 impl PostgresCaptureStore {
-    pub(crate) fn new(pool: PgPool) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
 }

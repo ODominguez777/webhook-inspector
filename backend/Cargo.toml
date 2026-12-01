@@ -1,13 +1,38 @@
-[package]
-name = "webhook-inspector"
+[workspace]
+members = ["crates/webhook-core", "crates/webhook-infra"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+publish = false
+
+[workspace.dependencies]
+sqlx = { version = "0.9", default-features = false, features = ["json", "postgres", "runtime-tokio"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+[package]
+name = "webhook-server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "webhook-inspector"
+path = "src/main.rs"
+
+[lints]
+workspace = true
 
 [dependencies]
 axum = "0.8"
-base64 = "0.22"
-bytes = "1"
 dotenvy = "0.15"
-serde_json = "1"
-sqlx = { version = "0.9", default-features = false, features = ["json", "postgres", "runtime-tokio"] }
+sqlx.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+webhook-core = { path = "crates/webhook-core" }
+webhook-infra = { path = "crates/webhook-infra" }

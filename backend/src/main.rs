@@ -2,6 +2,7 @@ mod capture;
 
 use axum::{Router, routing::get};
 use tokio::net::TcpListener;
+use webhook_infra::postgres::PostgresCaptureStore;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match dotenvy::from_path(".env") {
@@ -20,10 +21,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let result: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&pool).await?;
     println!("PostgreSQL check returned {result}");
 
-    let store = capture::postgres::PostgresCaptureStore::new(pool);
+    let store = PostgresCaptureStore::new(pool);
     let app = Router::new()
         .route("/health", get(health))
-        .merge(capture::http::routes(store));
+        .merge(capture::routes(store));
     let listener = TcpListener::bind("127.0.0.1:3001").await?;
 
     println!("Listening on http://127.0.0.1:3001");

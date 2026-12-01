@@ -1,45 +1,51 @@
-pub(crate) mod http;
-pub(crate) mod postgres;
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, OriginalUri, Path, State},
+    http::{HeaderMap, Method, StatusCode},
+    routing::any,
+};
 
-use std::future::Future;
+use webhook_core::capture::{CaptureError, CaptureStore, CapturedHeader, CapturedRequest, record};
 
-use bytes::Bytes;
+const MAX_CAPTURE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-pub(crate) struct CapturedRequest {
-    method: String,
-    target: String,
-    headers: Vec<CapturedHeader>,
+pub(crate) fn routes<S: CaptureStore + Clone + 'static>(store: S) -> Router {
+    Router::new()
+        .route(
+            "/webhooks/{ingest_key}",
+            any(capture::<S>).layer(DefaultBodyLimit::max(MAX_CAPTURE_BODY_BYTES)),
+        )
+        .with_state(store)
+}
+
+async fn capture<S: CaptureStore>(
+    State(store): State<S>,
+    Path(ingest_key): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
     body: Bytes,
-}
+) -> StatusCode {
+    let request = CapturedRequest {
+        method: method.to_string(),
+        target: uri.to_string(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| CapturedHeader {
+                name: name.as_str().to_owned(),
+                value: value.as_bytes().to_vec(),
+            })
+            .collect(),
+        body,
+    };
 
-struct CapturedHeader {
-    name: String,
-    value: Vec<u8>,
-}
-
-pub(crate) struct StoreError;
-
-enum CaptureError {
-    UnknownEndpoint,
-    Storage,
-}
-
-pub(crate) trait CaptureStore: Send + Sync {
-    fn insert_for_endpoint(
-        &self,
-        ingest_key: &str,
-        request: CapturedRequest,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-}
-
-async fn record(
-    store: &impl CaptureStore,
-    ingest_key: &str,
-    request: CapturedRequest,
-) -> Result<(), CaptureError> {
-    match store.insert_for_endpoint(ingest_key, request).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(CaptureError::UnknownEndpoint),
-        Err(StoreError) => Err(CaptureError::Storage),
+    match record(&store, &ingest_key, request).await {
+        Ok(()) => StatusCode::ACCEPTED,
+        Err(CaptureError::UnknownEndpoint) => StatusCode::NOT_FOUND,
+        Err(CaptureError::Storage) => {
+            eprintln!("Could not persist webhook capture");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     }
 }
