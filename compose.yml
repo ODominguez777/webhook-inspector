@@ -1,0 +1,91 @@
+services:
+  postgres:
+    image: postgres:17.9-bookworm
+    environment:
+      POSTGRES_DB: webhook_inspector
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.compose}
+      PG_MIGRATOR_PASSWORD: ${PG_MIGRATOR_PASSWORD:?Set PG_MIGRATOR_PASSWORD in .env.compose}
+      PG_APP_PASSWORD: ${PG_APP_PASSWORD:?Set PG_APP_PASSWORD in .env.compose}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deploy/postgres-init.sql:/docker-entrypoint-initdb.d/10-webhook-roles.sql:ro
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d webhook_inspector"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    image: webhook-inspector-backend:local
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://webhook_migrator:${PG_MIGRATOR_PASSWORD}@postgres:5432/webhook_inspector?sslmode=disable
+    command: ["migrate"]
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    image: webhook-inspector-backend:local
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      APP_MODE: operator
+      DATABASE_URL: postgresql://webhook_app:${PG_APP_PASSWORD}@postgres:5432/webhook_inspector?sslmode=disable
+      OPERATOR_API_TOKEN: ${OPERATOR_API_TOKEN:?Set OPERATOR_API_TOKEN in .env.compose}
+      MAX_CAPTURE_BODY_BYTES: ${MAX_CAPTURE_BODY_BYTES:-2097152}
+      WEBHOOK_PRIVATE_DESTINATIONS: ${WEBHOOK_PRIVATE_DESTINATIONS:-}
+    networks: [app, data]
+    ports:
+      - "127.0.0.1:${CAPTURE_PORT:-3001}:3001"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:3001/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  frontend:
+    image: webhook-inspector-frontend:local
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    environment:
+      APP_MODE: operator
+      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:3000}
+      ALLOW_INSECURE_HTTP: ${ALLOW_INSECURE_HTTP:-false}
+      TRUST_PROXY_CLIENT_IP: ${TRUST_PROXY_CLIENT_IP:-false}
+      OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:?Set OPERATOR_PASSWORD in .env.compose}
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env.compose}
+      BACKEND_URL: http://backend:3001
+      OPERATOR_API_TOKEN: ${OPERATOR_API_TOKEN}
+      PUBLIC_WEBHOOK_BASE_URL: ${PUBLIC_WEBHOOK_BASE_URL:-http://localhost:3001}
+    networks: [app]
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+
+networks:
+  app:
+  data:
+    internal: true

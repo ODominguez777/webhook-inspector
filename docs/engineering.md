@@ -1,6 +1,6 @@
 # Webhook Inspector engineering guide
 
-[The first-release design](design.md) defines the application behavior. The engineering foundation covers the existing Rust capture service and its checks. Inspection, forwarding, replay, operator authentication, and the demo are release milestones.
+[The first-release design](design.md) defines the application behavior. Use the [deployment guide](deployment.md) for the operator and demo container workflows.
 
 ## Local setup
 
@@ -16,13 +16,24 @@ just migrate
 just dev
 ```
 
-The local server listens on `127.0.0.1:3001`. Check `GET /health` after startup. `POST /webhooks/{ingest_key}` requires a matching row in `webhook_endpoints` and accepts up to 2 MiB in the current implementation. The basic workspace test suite and static checks run without a live database.
+The local server listens on `127.0.0.1:3001`. Check `GET /health` after startup. Provision an endpoint through the operator UI or `POST /api/endpoints`, then use its ingest key when sending to `/webhooks/{ingest_key}`. The default upload limit is 2 MiB. The basic workspace tests and static checks run without a live database.
 
-### Operator event list
+### Operator API
 
-Run `just migrate` to apply the index for recent events. Set `OPERATOR_API_TOKEN` to a randomly generated 64-character hexadecimal token in the ignored backend `.env` or process environment. The event list is disabled when the variable is absent. A malformed configured token causes a startup error.
+Set `OPERATOR_API_TOKEN` to a randomly generated 64-character hexadecimal token in the ignored backend `.env` or process environment. The operator API is disabled when the variable is absent. A malformed configured token causes a startup error.
 
-Send the token in the `Authorization: Bearer <token>` header to `GET /api/events`. The response contains the latest 50 event summaries, ordered by most recent capture time and then event ID. Each summary includes a redacted path and the current `capture_only` state. Keep the token server-side and use HTTPS if a deployment exposes this API through a reverse proxy.
+Send the token in the `Authorization: Bearer <token>` header. Keep it server-side and use HTTPS outside local development. Operator responses carry `Cache-Control: no-store`.
+
+| Method and route | Behavior |
+| --- | --- |
+| `GET /api/events` | Return the latest 50 event summaries, newest first. |
+| `GET /api/events/{id}` | Return event metadata and redacted or byte-safe header values. |
+| `GET /api/events/{id}/payload` | Return a text preview or a binary or empty indicator. |
+| `GET /api/events/{id}/body` | Download the original bytes as an attachment. |
+| `GET /api/events/{id}/attempts` | Return up to 100 attempts. Follow `next_before` with `?before={id}` for earlier entries. |
+| `POST /api/events/{id}/replay` | Queue or return an attempt for a JSON `replay_key` UUID. A fresh key with no enabled destination returns `409`. |
+| `GET /api/endpoints`, `POST /api/endpoints` | List endpoints or provision one with a JSON `name`. Use `?after={id}` for another endpoint page. |
+| `GET /api/endpoints/{id}/destination`, `PUT /api/endpoints/{id}/destination` | Read or save a destination with JSON `url` and `enabled`. |
 
 ## Commands and merge checks
 
@@ -38,12 +49,14 @@ Send the token in the `Authorization: Bearer <token>` header to `GET /api/events
 | `just architecture` | Check the allowed internal crate edges and the resolved core dependency graph. |
 | `just coverage` | Run the instrumented workspace tests and write `backend/target/coverage.lcov`. |
 | `just ci` | Run the full Rust gate, including coverage-backed tests and separate doctests. |
+| `just test-integration` | Exercise real HTTP and PostgreSQL in a temporary schema in `TEST_DATABASE_URL`. |
+| `just frontend-check`, `just test-browser` | Run frontend static and unit checks or build and verify browser journeys. |
 
-Lefthook checks Rust formatting in the working checkout for Rust changes and scans staged changes for secrets at commit time. The pre-push hook runs the architecture check. Run the full suite before merging. GitHub Actions uses the Nextest `ci` profile and uploads the LCOV report as `rust-coverage`. Its separate Gitleaks job scans the checked-out Git history.
+Lefthook checks Rust formatting in the working checkout for Rust changes and scans staged changes for secrets at commit time. The pre-push hook runs the architecture check. Run the full suite before merging. GitHub Actions uses the Nextest `ci` profile, runs a real PostgreSQL and HTTP integration job, and uploads LCOV as `rust-coverage`. The frontend job builds the app and runs Playwright. The Gitleaks job scans the checked-out Git history.
 
 To run a hook manually in Windows PowerShell, use `git hook run pre-commit` or `git hook run pre-push`. Git for Windows supplies the shell Lefthook uses for its jobs.
 
-After the checks have appeared on the remote, configure a ruleset for the default branch with owner approval. Require a pull request and the `Rust checks` and `Secret scan` status checks. Block force pushes and branch deletion. Require a review when an independent reviewer is available. Enable GitHub secret scanning and push protection where available. [GitHub branch protection guidance](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches), [GitHub secret scanning](https://docs.github.com/en/code-security/concepts/secret-security/secret-scanning)
+After the checks have appeared on the remote, configure a ruleset for the default branch with owner approval. Require a pull request and the `Rust checks`, `Frontend and browser checks`, and `Secret scan` status checks. Block force pushes and branch deletion. Require a review when an independent reviewer is available. Enable GitHub secret scanning and push protection where available. [GitHub branch protection guidance](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches), [GitHub secret scanning](https://docs.github.com/en/code-security/concepts/secret-security/secret-scanning)
 
 ## Development test policy
 
@@ -64,11 +77,11 @@ For a focused run from the root, `cargo nextest run --manifest-path backend/Carg
 | Frontend components or API integration | Run component tests for rendering, states, and interactions. For changed journeys, run browser tests for navigation, replay, keyboard access, and session isolation with accessibility assertions. |
 | Crate boundaries or architecture guard | Run `just architecture` and review port types, responsibilities, and transaction ownership. Run compile and tests for the affected packages. |
 
-The foundation includes capture service unit tests for successful persistence, an unknown endpoint, and a storage failure. The database, HTTP, property-based, browser, and security scenarios in the matrix guide test selection as those suites are added.
+The capture service unit tests cover successful persistence, an unknown endpoint, and a storage failure. The integration suite verifies the production HTTP and SQLx adapters with an isolated PostgreSQL schema and a controlled HTTP receiver.
 
 ## First-release acceptance tests
 
-Implement these scenarios with the corresponding features. The detailed expectations and user-visible states come from the [approved design](design.md#release-acceptance).
+The detailed expectations and user-visible states come from the approved design. [Release acceptance](design.md#release-acceptance)
 
 | Scenario | Evidence |
 | --- | --- |
@@ -88,7 +101,7 @@ Implement these scenarios with the corresponding features. The detailed expectat
 - For ingress and egress changes, review body, header, response, and time limits. Keep credentials and inbound host overrides out of forwarding by default. Preserve eligible representation headers and original body bytes. Recheck expiry and ambiguous delivery handling when deadlines change.
 - For storage changes, review SQL parameters, least-privilege roles, protection of captured data and credentials, retention, migration safety, and concurrency. Check applicable advisories using Cargo Deny and scan changes for secrets using Gitleaks. Review any test artifact or log that can contain a sensitive value.
 
-**Open decisions.** Resolve the self-hosted private-network destination policy before exposing live forwarding in a release. Define which private destinations may be reached and who can configure them. The design also leaves self-hosted authentication, release payload and response limits, and retention defaults open. The current capture limit is a property of the existing route.
+The first release uses a single-operator session and a server-side API token. Private delivery targets require an exact host-and-port allowlist, and deployments can enforce stricter egress rules. Capture defaults to 2 MiB and stored data remains until an operator removes it. [Deployment policy and limits](deployment.md)
 
 ## Codex and tools by phase
 
@@ -96,4 +109,8 @@ Codex assembles guidance from its global instructions through the repository roo
 
 - Use Superpowers for planning, debugging, and verification. Rust Analyzer is available through the verified VS Code extension and the pinned `rust-analyzer` command. A native Codex language-server integration remains unverified. Run Cargo and Clippy for type and lint results in Codex. Consult the project-scoped Context7 server for version-specific APIs and use official upstream documentation if a library or version is missing. Use the repository architecture skill for code review of responsibilities and port contracts. The Cargo metadata guard fits the three-crate structure by checking the workspace's resolved package data directly.
 - Use Rust's built-in tests and Nextest now. Add Tokio time controls, Tower helpers, Wiremock, Proptest, or SQLx test utilities when the corresponding scenario needs them. Add Testcontainers when real-database isolation and CI infrastructure warrant it. Consider Cargo Expand for macro investigation and Cargo Fuzz for an identified parser with a seed corpus. Cargo Deny already handles advisory checks, so a separate Cargo Audit check would repeat that work. Evaluate Semgrep when a concrete rule can catch a recurring regression and Trivy when an image or deployment artifact is available for scanning.
-- The frontend starts with an approved Next.js app and API contracts. At that point add `frontend/AGENTS.md`, a lockfile, strict TypeScript, Next.js ESLint for correctness, Prettier for formatting, and Knip for unused exports and dependencies. Use feature-oriented modules and enforce import boundaries if the first features establish a useful boundary. Add Vitest and Testing Library for component behavior, Playwright for working browser journeys, and axe-core checks alongside keyboard and responsive review. Use Impeccable, Vercel React Best Practices, and Playwright MCP when a frontend task benefits from them. Add frontend CI when those commands exercise real code. Revisit Storybook once the app has reusable components worth documenting.
+- The Next.js frontend uses strict TypeScript, ESLint, Prettier, and Knip. Vitest and Testing Library cover component behavior. Playwright covers operator and demo journeys and is part of frontend CI. See `frontend/AGENTS.md` for frontend conventions.
+
+## Live browser verification
+
+Run `just test-browser-live` with clean local operator and demo deployments and a controlled HTTP receiver reachable from the operator backend. Set `TEST_OPERATOR_ORIGIN`, `TEST_OPERATOR_PASSWORD`, and `TEST_DEMO_ORIGIN`. Set `TEST_FAILING_DESTINATION` to a URL that returns HTTP 503 and `TEST_WORKING_DESTINATION` to one that returns HTTP 204. Set `TEST_AMBIGUOUS_DESTINATION` to a URL that reads the request body and closes the connection without responding. Install Chromium from `frontend` with `npx playwright install chromium` before running the test. Set `TEST_SCREENSHOT_DIRECTORY` to save screenshots of the live application.
