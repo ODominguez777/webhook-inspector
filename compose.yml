@@ -39,6 +39,8 @@ services:
       APP_MODE: operator
       DATABASE_URL: postgresql://webhook_app:${PG_APP_PASSWORD}@postgres:5432/webhook_inspector?sslmode=disable
       OPERATOR_API_TOKEN: ${OPERATOR_API_TOKEN:?Set OPERATOR_API_TOKEN in .env.compose}
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:-}
       MAX_CAPTURE_BODY_BYTES: ${MAX_CAPTURE_BODY_BYTES:-2097152}
       WEBHOOK_PRIVATE_DESTINATIONS: ${WEBHOOK_PRIVATE_DESTINATIONS:-}
     networks: [app, data]
@@ -68,6 +70,9 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env.compose}
       BACKEND_URL: http://backend:3001
       OPERATOR_API_TOKEN: ${OPERATOR_API_TOKEN}
+      OPERATOR_AUTH: ${OPERATOR_AUTH:-password}
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:-}
       PUBLIC_WEBHOOK_BASE_URL: ${PUBLIC_WEBHOOK_BASE_URL:-http://localhost:3001}
     networks: [app]
     ports:

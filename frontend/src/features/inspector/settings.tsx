@@ -6,6 +6,12 @@ import type { Destination, Endpoint } from "@/lib/contracts";
 import { ApiError, errorMessage, request } from "./api";
 import { useResource } from "./data";
 import { Dialog } from "./dialog";
+import {
+    environmentLabel,
+    EnvironmentOptions,
+    EnvironmentSettings,
+    type useEnvironments,
+} from "./environments";
 import { ErrorMessage, Skeleton, Spinner } from "./primitives";
 
 function webhookUrl(base: string, key: string): string {
@@ -22,6 +28,20 @@ function webhookUrl(base: string, key: string): string {
     } catch {
         return "";
     }
+}
+
+function ForwardingLoading({ announce = true }: { announce?: boolean }) {
+    return (
+        <section
+            className="settings-section settings-forwarding"
+            aria-hidden={announce ? undefined : true}
+        >
+            <h3>
+                <Settings2 size={17} aria-hidden="true" /> Forwarding
+            </h3>
+            <Skeleton label="Loading destination" rows={4} />
+        </section>
+    );
 }
 
 function DestinationForm({
@@ -72,7 +92,10 @@ function DestinationForm({
     }
 
     return (
-        <form className="settings-section" onSubmit={submit}>
+        <form
+            className="settings-section settings-forwarding"
+            onSubmit={submit}
+        >
             <h3>
                 <Settings2 size={17} aria-hidden="true" /> Forwarding
             </h3>
@@ -135,7 +158,9 @@ function EndpointDetails({
         `/api/endpoints/${endpoint.id}/destination`,
         { onExpired },
     );
-    const url = webhookUrl(webhookBase, endpoint.ingest_key);
+    const url = endpoint.ingest_key
+        ? webhookUrl(webhookBase, endpoint.ingest_key)
+        : "";
     const [copied, setCopied] = useState(false);
     const [copyNote, setCopyNote] = useState("");
     const urlField = useRef<HTMLInputElement>(null);
@@ -154,7 +179,7 @@ function EndpointDetails({
 
     return (
         <>
-            <section className="settings-section">
+            <section className="settings-section settings-capture-url">
                 <h3>Webhook URL</h3>
                 {url ? (
                     <>
@@ -193,8 +218,9 @@ function EndpointDetails({
                     </>
                 ) : (
                     <p className="field-hint">
-                        Set the public webhook origin on the server to generate
-                        a capture URL.
+                        {endpoint.ingest_key
+                            ? "Set the public webhook origin on the server to generate a capture URL."
+                            : "Your membership does not allow viewing the capture URL."}
                     </p>
                 )}
             </section>
@@ -211,9 +237,7 @@ function EndpointDetails({
                     onExpired={onExpired}
                 />
             ) : (
-                !destination.error && (
-                    <Skeleton label="Loading destination" rows={2} />
-                )
+                !destination.error && <ForwardingLoading />
             )}
         </>
     );
@@ -221,12 +245,16 @@ function EndpointDetails({
 
 export function Settings({
     endpointId,
+    environments,
+    environmentId,
     webhookBase,
     onChanged,
     onClose,
     onExpired,
 }: {
     endpointId?: string;
+    environments: ReturnType<typeof useEnvironments>;
+    environmentId: string;
     webhookBase: string;
     onChanged: () => void;
     onClose: () => void;
@@ -237,6 +265,7 @@ export function Settings({
     });
     const [selection, setSelection] = useState(endpointId ?? "");
     const [created, setCreated] = useState<Endpoint[]>([]);
+    const [moved, setMoved] = useState<Record<string, string>>({});
     const [creating, setCreating] = useState(false);
     const [createError, setCreateError] = useState("");
     const [busy, setBusy] = useState(false);
@@ -250,12 +279,27 @@ export function Settings({
         ...created.filter((item) => !known.some(({ id }) => id === item.id)),
         ...known,
     ];
-    const selected = all.find(({ id }) => id === selection) ?? all[0];
+    const active = selection ? all.find(({ id }) => id === selection) : all[0];
+    const selected = active && {
+        ...active,
+        environment_id: moved[active.id] ?? active.environment_id,
+    };
     const cursor = later
         ? after
         : first.length === 100
           ? first.at(-1)?.id
           : undefined;
+    const scopes = new Map(environments.items.map((item) => [item.id, item]));
+    const labels = new Map<string, number>();
+    const options = all.map((item) => {
+        const scopeId = moved[item.id] ?? item.environment_id;
+        const scope = scopes.get(scopeId);
+        const label = `${item.name} — ${scope ? environmentLabel(scope) : `Environment ${scopeId}`}`;
+        labels.set(label, (labels.get(label) ?? 0) + 1);
+        return { id: item.id, label };
+    });
+    const unresolved = Boolean(selection && !selected);
+    const loadingEndpoints = !endpoints.data && !endpoints.error;
 
     async function loadMore() {
         if (!cursor || loadingMore) return;
@@ -279,13 +323,15 @@ export function Settings({
 
     async function create(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
-        const name = new FormData(event.currentTarget).get("endpoint-name");
+        const form = new FormData(event.currentTarget);
+        const name = form.get("endpoint-name");
+        const scope = form.get("new-endpoint-environment");
         setBusy(true);
         setCreateError("");
         try {
             const item = await request<Endpoint>("/api/endpoints", {
                 method: "POST",
-                data: { name },
+                data: { name, ...(scope ? { environment_id: scope } : {}) },
             });
             setCreated((items) => [item, ...items]);
             setSelection(item.id);
@@ -301,35 +347,38 @@ export function Settings({
 
     return (
         <Dialog title="Endpoint settings" onClose={onClose} wide>
-            <div className="dialog-body">
-                {endpoints.error && (
-                    <ErrorMessage onRetry={endpoints.refresh}>
-                        {endpoints.error}
-                    </ErrorMessage>
-                )}
-                {!endpoints.data && !endpoints.error && (
-                    <Skeleton label="Loading endpoints" rows={2} />
-                )}
-                {endpoints.data && (
-                    <div className="settings-section">
-                        <div className="settings-heading">
+            <div className="dialog-body endpoint-settings">
+                <div className="endpoint-settings-controls">
+                    {endpoints.error && (
+                        <ErrorMessage onRetry={endpoints.refresh}>
+                            {endpoints.error}
+                        </ErrorMessage>
+                    )}
+                    {loadingEndpoints && (
+                        <section className="settings-section settings-endpoint-loading">
                             <h3>Capture endpoints</h3>
-                            <button
-                                className="button"
-                                type="button"
-                                onClick={() => setCreating(true)}
-                                disabled={creating}
-                            >
-                                <Plus size={15} aria-hidden="true" /> New
-                                endpoint
-                            </button>
-                        </div>
-                        {creating && (
-                            <form className="create-form" onSubmit={create}>
-                                <label htmlFor="endpoint-name">
-                                    Endpoint name
-                                </label>
-                                <div className="copy-field">
+                            <Skeleton label="Loading endpoints" rows={2} />
+                        </section>
+                    )}
+                    {endpoints.data && (
+                        <div className="settings-section">
+                            <div className="settings-heading">
+                                <h3>Capture endpoints</h3>
+                                <button
+                                    className="button"
+                                    type="button"
+                                    onClick={() => setCreating(true)}
+                                    disabled={creating}
+                                >
+                                    <Plus size={15} aria-hidden="true" /> New
+                                    endpoint
+                                </button>
+                            </div>
+                            {creating && (
+                                <form className="create-form" onSubmit={create}>
+                                    <label htmlFor="endpoint-name">
+                                        Endpoint name
+                                    </label>
                                     <input
                                         id="endpoint-name"
                                         name="endpoint-name"
@@ -338,84 +387,149 @@ export function Settings({
                                         placeholder="Payments test"
                                         autoComplete="off"
                                     />
-                                    <button
-                                        className="button button-primary"
-                                        disabled={busy}
+                                    <label htmlFor="new-endpoint-environment">
+                                        New endpoint environment
+                                    </label>
+                                    <select
+                                        id="new-endpoint-environment"
+                                        name="new-endpoint-environment"
+                                        defaultValue={environmentId}
                                     >
-                                        {busy ? <Spinner /> : null} Create
-                                        endpoint
+                                        <option value="">
+                                            Unassigned (default)
+                                        </option>
+                                        <EnvironmentOptions
+                                            environments={environments.items}
+                                        />
+                                    </select>
+                                    {createError && (
+                                        <ErrorMessage>
+                                            {createError}
+                                        </ErrorMessage>
+                                    )}
+                                    <div className="settings-actions">
+                                        <button
+                                            className="button button-primary"
+                                            disabled={busy}
+                                        >
+                                            {busy ? <Spinner /> : null} Create
+                                            endpoint
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="text-button"
+                                            onClick={() => {
+                                                setCreating(false);
+                                                setCreateError("");
+                                            }}
+                                            disabled={busy}
+                                        >
+                                            Cancel
+                                        </button>
+                                    </div>
+                                </form>
+                            )}
+                            {all.length > 0 ? (
+                                <>
+                                    <label htmlFor="endpoint-select">
+                                        Selected endpoint
+                                    </label>
+                                    <select
+                                        id="endpoint-select"
+                                        value={selected?.id ?? ""}
+                                        aria-describedby={
+                                            unresolved
+                                                ? "endpoint-select-hint"
+                                                : undefined
+                                        }
+                                        onChange={(event) =>
+                                            setSelection(event.target.value)
+                                        }
+                                    >
+                                        {unresolved && (
+                                            <option value="" disabled>
+                                                Choose an endpoint
+                                            </option>
+                                        )}
+                                        {options.map(({ id, label }) => (
+                                            <option key={id} value={id}>
+                                                {(labels.get(label) ?? 0) > 1
+                                                    ? `${label} (${id})`
+                                                    : label}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </>
+                            ) : (
+                                !creating &&
+                                !unresolved && (
+                                    <p className="field-hint">
+                                        Create an endpoint to get a webhook URL.
+                                    </p>
+                                )
+                            )}
+                            {unresolved && (
+                                <p
+                                    className="field-hint"
+                                    id="endpoint-select-hint"
+                                >
+                                    {cursor
+                                        ? "Load more endpoints to find this event’s endpoint. You can also choose an endpoint from this page."
+                                        : "This event’s endpoint is unavailable. Choose an endpoint to continue."}
+                                </p>
+                            )}
+                            {moreError && (
+                                <ErrorMessage>{moreError}</ErrorMessage>
+                            )}
+                            {cursor && (
+                                <div>
+                                    <button
+                                        type="button"
+                                        className="button"
+                                        disabled={loadingMore}
+                                        onClick={loadMore}
+                                    >
+                                        {loadingMore ? <Spinner /> : null} Load
+                                        more endpoints
                                     </button>
                                 </div>
-                                <button
-                                    type="button"
-                                    className="text-button"
-                                    onClick={() => {
-                                        setCreating(false);
-                                        setCreateError("");
-                                    }}
-                                    disabled={busy}
-                                >
-                                    Cancel
-                                </button>
-                                {createError && (
-                                    <ErrorMessage>{createError}</ErrorMessage>
-                                )}
-                            </form>
-                        )}
-                        {selected ? (
-                            <>
-                                <label htmlFor="endpoint-select">
-                                    Selected endpoint
-                                </label>
-                                <select
-                                    id="endpoint-select"
-                                    value={selected.id}
-                                    onChange={(event) =>
-                                        setSelection(event.target.value)
-                                    }
-                                >
-                                    {all.map((endpoint) => (
-                                        <option
-                                            key={endpoint.id}
-                                            value={endpoint.id}
-                                        >
-                                            {endpoint.name}
-                                        </option>
-                                    ))}
-                                </select>
-                            </>
-                        ) : (
-                            !creating && (
-                                <p className="field-hint">
-                                    Create an endpoint to get a webhook URL.
-                                </p>
-                            )
-                        )}
-                        {moreError && <ErrorMessage>{moreError}</ErrorMessage>}
-                        {cursor && (
-                            <div>
-                                <button
-                                    type="button"
-                                    className="button"
-                                    disabled={loadingMore}
-                                    onClick={loadMore}
-                                >
-                                    {loadingMore ? <Spinner /> : null} Load more
-                                    endpoints
-                                </button>
-                            </div>
-                        )}
-                    </div>
-                )}
-                {selected && (
-                    <EndpointDetails
-                        key={selected.id}
+                            )}
+                        </div>
+                    )}
+                    <EnvironmentSettings
                         endpoint={selected}
-                        webhookBase={webhookBase}
-                        onSaved={onChanged}
+                        environments={environments}
+                        activeId={environmentId}
+                        onMoved={(id, scope) => {
+                            setMoved((items) => ({ ...items, [id]: scope }));
+                            onChanged();
+                        }}
                         onExpired={onExpired}
                     />
-                )}
+                </div>
+                <div className="endpoint-settings-details">
+                    {loadingEndpoints && (
+                        <>
+                            <section className="settings-section settings-capture-url">
+                                <h3>Webhook URL</h3>
+                                <div
+                                    className="settings-capture-placeholder"
+                                    aria-hidden="true"
+                                />
+                            </section>
+                            <ForwardingLoading announce={false} />
+                        </>
+                    )}
+                    {selected && (
+                        <EndpointDetails
+                            key={selected.id}
+                            endpoint={selected}
+                            webhookBase={webhookBase}
+                            onSaved={onChanged}
+                            onExpired={onExpired}
+                        />
+                    )}
+                </div>
             </div>
         </Dialog>
     );

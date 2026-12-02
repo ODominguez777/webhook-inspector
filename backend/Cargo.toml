@@ -35,7 +35,9 @@ workspace = true
 axum = "0.8"
 base64 = "0.22"
 dotenvy = "0.15"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sqlx.workspace = true
 subtle = "2.6"
 time = { workspace = true, features = ["serde-well-known"] }
@@ -45,5 +47,4 @@ webhook-core = { path = "crates/webhook-core" }
 webhook-infra = { path = "crates/webhook-infra" }
 
 [dev-dependencies]
-serde_json = "1"
 tower = { version = "0.5", features = ["util"] }

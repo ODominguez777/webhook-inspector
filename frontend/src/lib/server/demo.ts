@@ -265,6 +265,12 @@ export function inspectDemo(
                 403,
                 "Endpoint provisioning is unavailable in the demo.",
             );
+        case "environments":
+        case "environment":
+            return problem(
+                403,
+                "Environment settings are unavailable in the demo.",
+            );
         case "replay": {
             if (!sample) return problem(404, "This event could not be found.");
             if (route.id !== fixtureId)

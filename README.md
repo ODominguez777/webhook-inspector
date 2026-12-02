@@ -5,6 +5,7 @@ Capture webhooks, inspect what arrived, and replay a delivery after fixing its d
 ## What you can do
 
 - Provision a webhook URL, send a request, and inspect its method, time, repeated headers, and payload.
+- Group capture endpoints by organization, application, and environment. Filter the event log by environment.
 - Download the exact captured body, including binary and compressed payloads.
 - Set a forwarding destination and see queued, sending, succeeded, failed, and unknown outcomes.
 - Replay an event using the current destination while keeping the original delivery history.
@@ -32,11 +33,15 @@ Invoke-WebRequest -Uri '<webhook-url>' -Method Post -ContentType 'application/js
 
 The server returns `202 Accepted` after PostgreSQL stores the request. Open the event in the inspector to view its headers, payload, and delivery history. Configure a destination for the endpoint, then use **Replay** to send an already captured event. If the result is **Unknown**, the downstream service may already have processed the request.
 
+Use **Endpoint settings** to create an environment or move an existing endpoint. Its webhook URL stays valid, and its event history follows it into the selected environment. Migration `0004` groups existing endpoints under **Default organization / Default application / Unassigned** so you can assign them at your own pace.
+
 Use `just compose-down` to stop the stack. The database volume persists across restarts. See the [deployment guide](docs/deployment.md) for migration, proxy, and credential configuration.
 
 ## Run the demo
 
 Copy `.env.demo.example` to `.env.demo` and supply a random `SESSION_SECRET` independent of the operator deployment. Run `just demo-up` and open [the local demo](http://localhost:3002). Open the seeded failed event and replay it to see a simulated success alongside the original failure. Use `just demo-down` to stop the demo.
+
+[90-second demo walkthrough in Spanish](docs/demo-script.md)
 
 ## Architecture
 
@@ -59,4 +64,4 @@ Run `npm ci` and `npx playwright install chromium` from `frontend` before fronte
 
 Use HTTPS when exposing the application beyond loopback. Browser sessions use signed, expiring cookies, and the backend operator token stays server-side. Keep webhook URLs private. The inspector masks sensitive headers and omits the ingest key from event paths. Forwarding validates and pins resolved addresses, disables redirects, and blocks private destinations by default. Demo mode has synthetic data and no backend or outbound forwarding service.
 
-The first release has one operator, lists the most recent 50 events, and uses manual replay. The capture limit defaults to 2 MiB. Captures and attempts persist until an operator explicitly removes them from PostgreSQL. Filtered and paginated event browsing and finer-grained operator access are future improvements.
+The self-hosted app supports a single operator with password access or individual GitHub sign-in with organization memberships and environment grants. It lists the most recent 50 events across accessible environments or within the selected environment. Replay is manual. The capture limit defaults to 2 MiB. Captures and attempts persist until an operator explicitly removes them from PostgreSQL. [GitHub operator access](docs/engineering.md#github-operator-access)

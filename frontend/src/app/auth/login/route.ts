@@ -14,9 +14,10 @@ import {
     passwordMatches,
     setSessionCookie,
 } from "@/lib/server/session";
+import { supabaseOperatorMode } from "@/lib/server/github-auth";
 
 export async function POST(request: Request) {
-    if (appMode() !== "operator")
+    if (appMode() !== "operator" || supabaseOperatorMode())
         return problem(404, "Operator sign-in is unavailable.");
     if (!isSameOrigin(request))
         return problem(403, "Open the sign-in page to continue.");

@@ -12,19 +12,30 @@ use webhook_core::{
     },
 };
 
-use crate::postgres::PostgresWebhookStore;
+use crate::{access::actor, postgres::PostgresWebhookStore};
 
 impl InspectionStore for PostgresWebhookStore {
-    async fn list_recent(&self, limit: i64) -> Result<Vec<EventSummary>, InspectionStoreError> {
+    async fn list_recent(
+        &self,
+        environment_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<EventSummary>, InspectionStoreError> {
         let rows = sqlx::query_as(
             "SELECT event.id, event.endpoint_id, event.method, event.received_at,
                     (SELECT state FROM webhook_delivery_attempts
                      WHERE event_id = event.id ORDER BY queued_at DESC, id DESC LIMIT 1)
              FROM webhook_events AS event
+             WHERE webhook_can_access_endpoint($3, event.endpoint_id, false)
+               AND ($2::uuid IS NULL OR EXISTS (
+                 SELECT 1 FROM webhook_endpoints AS endpoint
+                 WHERE endpoint.id = event.endpoint_id AND endpoint.environment_id = $2
+             ))
              ORDER BY event.received_at DESC, event.id DESC
              LIMIT $1",
         )
         .bind(limit)
+        .bind(environment_id)
+        .bind(actor())
         .fetch_all(&self.pool)
         .await
         .map_err(|_| InspectionStoreError)?;
@@ -50,9 +61,11 @@ impl InspectionStore for PostgresWebhookStore {
                     (SELECT state FROM webhook_delivery_attempts
                      WHERE event_id = event.id ORDER BY queued_at DESC, id DESC LIMIT 1),
                     event.headers
-             FROM webhook_events AS event WHERE event.id = $1",
+             FROM webhook_events AS event WHERE event.id = $1
+               AND webhook_can_access_endpoint($2, event.endpoint_id, false)",
         )
         .bind(id)
+        .bind(actor())
         .fetch_optional(&self.pool)
         .await
         .map_err(|_| InspectionStoreError)?;
@@ -82,11 +95,15 @@ impl InspectionStore for PostgresWebhookStore {
     }
 
     async fn read_payload(&self, id: Uuid) -> Result<Option<StoredPayload>, InspectionStoreError> {
-        let row = sqlx::query_as("SELECT body, headers FROM webhook_events WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|_| InspectionStoreError)?;
+        let row = sqlx::query_as(
+            "SELECT body, headers FROM webhook_events WHERE id = $1
+            AND webhook_can_access_endpoint($2, endpoint_id, false)",
+        )
+        .bind(id)
+        .bind(actor())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| InspectionStoreError)?;
 
         row.map(|(body, Json(headers)): (Vec<u8>, Json<Value>)| {
             Ok(StoredPayload {
@@ -98,57 +115,81 @@ impl InspectionStore for PostgresWebhookStore {
     }
 
     async fn read_body(&self, id: Uuid) -> Result<Option<Bytes>, InspectionStoreError> {
-        let body =
-            sqlx::query_scalar::<_, Vec<u8>>("SELECT body FROM webhook_events WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|_| InspectionStoreError)?;
+        let body = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT body FROM webhook_events WHERE id = $1
+                AND webhook_can_access_endpoint($2, endpoint_id, false)",
+        )
+        .bind(id)
+        .bind(actor())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| InspectionStoreError)?;
         Ok(body.map(Into::into))
     }
 
     async fn list_endpoints(
         &self,
+        environment_id: Option<Uuid>,
         after: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<WebhookEndpoint>, InspectionStoreError> {
         let rows = sqlx::query_as(
-            "SELECT id, name, ingest_key FROM webhook_endpoints
-             WHERE $1::uuid IS NULL OR id > $1
+            "SELECT id, name,
+                    CASE WHEN webhook_can_access_environment($4, environment_id, true)
+                         THEN ingest_key ELSE '' END,
+                    environment_id FROM webhook_endpoints
+             WHERE ($1::uuid IS NULL OR id > $1)
+               AND ($3::uuid IS NULL OR environment_id = $3)
+               AND webhook_can_access_environment($4, environment_id, false)
              ORDER BY id LIMIT $2",
         )
         .bind(after)
         .bind(limit)
+        .bind(environment_id)
+        .bind(actor())
         .fetch_all(&self.pool)
         .await
         .map_err(|_| InspectionStoreError)?;
 
         Ok(rows
             .into_iter()
-            .map(|(id, name, ingest_key)| WebhookEndpoint {
+            .map(|(id, name, ingest_key, environment_id)| WebhookEndpoint {
                 id,
                 name,
                 ingest_key,
+                environment_id,
             })
             .collect())
     }
 
-    async fn create_endpoint(&self, name: &str) -> Result<WebhookEndpoint, InspectionStoreError> {
-        let (id, name, ingest_key) = sqlx::query_as(
-            "INSERT INTO webhook_endpoints (name, ingest_key)
-             VALUES ($1, replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''))
-             RETURNING id, name, ingest_key",
+    async fn create_endpoint(
+        &self,
+        name: &str,
+        environment_id: Option<Uuid>,
+    ) -> Result<Option<WebhookEndpoint>, InspectionStoreError> {
+        let row = sqlx::query_as(
+            "INSERT INTO webhook_endpoints (name, ingest_key, environment_id)
+             SELECT $1, replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''), id
+             FROM webhook_environments
+             WHERE id = COALESCE($2, '00000000-0000-4000-8000-000000000003'::uuid)
+               AND webhook_can_access_environment($3, id, true)
+             RETURNING id, name, ingest_key, environment_id",
         )
         .bind(name)
-        .fetch_one(&self.pool)
+        .bind(environment_id)
+        .bind(actor())
+        .fetch_optional(&self.pool)
         .await
         .map_err(|_| InspectionStoreError)?;
 
-        Ok(WebhookEndpoint {
-            id,
-            name,
-            ingest_key,
-        })
+        Ok(
+            row.map(|(id, name, ingest_key, environment_id)| WebhookEndpoint {
+                id,
+                name,
+                ingest_key,
+                environment_id,
+            }),
+        )
     }
 }
 

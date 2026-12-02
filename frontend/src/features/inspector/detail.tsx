@@ -269,7 +269,7 @@ export function Detail({
                         Event <code>{event.id.slice(0, 8)}</code>
                     </span>
                 </div>
-                <div className="detail-title-row">
+                <div className="detail-record">
                     <div className="detail-title">
                         <Method method={event.method} />
                         <h1 id="request-title">{event.request_path}</h1>
@@ -287,13 +287,13 @@ export function Detail({
                         <RotateCcw size={16} aria-hidden="true" />{" "}
                         {retryKey ? "Retry replay" : "Replay"}
                     </button>
-                </div>
-                <div className="detail-meta">
-                    <span className="detail-time">
-                        <CalendarClock size={15} aria-hidden="true" />{" "}
-                        <Time value={event.received_at} />
-                    </span>
-                    <Status state={latest} />
+                    <div className="detail-meta">
+                        <Status state={latest} />
+                        <span className="detail-time">
+                            <CalendarClock size={15} aria-hidden="true" />{" "}
+                            <Time value={event.received_at} />
+                        </span>
+                    </div>
                 </div>
                 <div className="destination-strip">
                     <SendIcon size={15} />

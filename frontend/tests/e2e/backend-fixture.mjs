@@ -5,6 +5,25 @@ const endpointId = "f12ee2a9-3c32-4148-8b60-bf92474d194f";
 const eventId = "e2bc2e0d-b792-4140-a927-b81e76e8d7b7";
 const oldId = "22ed86cb-f8be-4381-b4e1-37c192658bc8";
 const failedId = "62ee64d0-2301-4a2a-9e38-f404f9798b6d";
+const archiveEndpointId = "a57766d5-0b32-4e29-bf0c-793533f774b8";
+const archiveEventId = "74a54a18-117f-4435-997e-d982c9f9dbe7";
+const defaultEnvironment = {
+    id: "0996c07e-9571-439c-a6f2-f55b0a39e111",
+    name: "Unassigned",
+    project_id: "aa670a21-8a2d-444f-8b2e-ca59c8ba4155",
+    project_name: "Default application",
+    organization_id: "64ac2c16-7e83-4710-a3fe-12423b2719e8",
+    organization_name: "Default organization",
+};
+const archiveEnvironment = {
+    ...defaultEnvironment,
+    id: "1efb03f2-930d-430d-9420-656b37e0fa57",
+    name: "Archive",
+};
+const environments = new Map([
+    [defaultEnvironment.id, defaultEnvironment],
+    [archiveEnvironment.id, archiveEnvironment],
+]);
 const eventTime = "2026-10-02T15:13:24.360Z";
 const payload = Buffer.from(
     ' { "branch": "stable", "count": 90071992547409931 }\n',
@@ -27,9 +46,25 @@ const endpoints = new Map([
             id: endpointId,
             name: "Build notifications",
             ingest_key: "synthetic-ci-ingest-key",
+            environment_id: defaultEnvironment.id,
         },
     ],
 ]);
+for (let index = 1; index < 100; index += 1) {
+    const id = randomUUID();
+    endpoints.set(id, {
+        id,
+        name: `Fixture endpoint ${index}`,
+        ingest_key: `synthetic-page-${index}`,
+        environment_id: defaultEnvironment.id,
+    });
+}
+endpoints.set(archiveEndpointId, {
+    id: archiveEndpointId,
+    name: "Build notifications",
+    ingest_key: "synthetic-archive-ingest-key",
+    environment_id: archiveEnvironment.id,
+});
 const destinations = new Map([
     [endpointId, { url: "https://old.example.test/hook", enabled: true }],
 ]);
@@ -98,14 +133,28 @@ createServer(async (request, response) => {
         request_path: "/webhooks/[redacted]?source=test",
         delivery_state: "capture_only",
     };
+    const environmentId = url.searchParams.get("environment_id");
     if (path === "/api/events" && method === "GET")
-        return json(200, { events: [current, older] });
+        return json(200, {
+            events: [current, older].filter(
+                ({ endpoint_id: id }) =>
+                    !environmentId ||
+                    endpoints.get(id).environment_id === environmentId,
+            ),
+        });
     if (path === `/api/events/${oldId}`)
         return json(200, { ...older, headers: [] });
     if (path === `/api/events/${oldId}/payload`)
         return json(200, { kind: "empty", text: null, size_bytes: 0 });
     if (path === `/api/events/${oldId}/attempts`)
         return json(200, { attempts: [], next_before: null });
+    if (path === `/api/events/${archiveEventId}`)
+        return json(200, {
+            ...older,
+            id: archiveEventId,
+            endpoint_id: archiveEndpointId,
+            headers: [],
+        });
     if (path === `/api/events/${eventId}`)
         return json(200, { ...current, headers });
     if (path === `/api/events/${eventId}/payload`)
@@ -157,19 +206,78 @@ createServer(async (request, response) => {
         attempts.set(key, entry);
         return json(202, { id: entry.id, state: "queued" });
     }
-    if (path === "/api/endpoints") {
-        if (method === "GET")
-            return json(200, { endpoints: [...endpoints.values()] });
+    const after = url.searchParams.get("after");
+    if (path === "/api/environments") {
+        const all = [...environments.values()];
+        if (method === "GET") {
+            const start = after
+                ? all.findIndex(({ id }) => id === after) + 1
+                : 0;
+            const page = all.slice(start, start + 1);
+            return json(200, {
+                environments: page,
+                next_after: start + 1 < all.length ? page[0].id : null,
+            });
+        }
         if (method === "POST") {
-            const { name } = await requestBody(request);
+            const { organization_name, project_name, name } =
+                await requestBody(request);
+            const company = all.find(
+                (entry) => entry.organization_name === organization_name,
+            );
+            const app = all.filter(
+                (entry) =>
+                    entry.organization_name === organization_name &&
+                    entry.project_name === project_name,
+            );
+            const known = app.find((entry) => entry.name === name);
+            if (known) return json(200, known);
+            const environment = {
+                id: randomUUID(),
+                name,
+                project_id: app[0]?.project_id ?? randomUUID(),
+                project_name,
+                organization_id: company?.organization_id ?? randomUUID(),
+                organization_name,
+            };
+            environments.set(environment.id, environment);
+            return json(200, environment);
+        }
+    }
+    if (path === "/api/endpoints") {
+        if (method === "GET") {
+            const matching = [...endpoints.values()].filter(
+                (endpoint) =>
+                    !environmentId || endpoint.environment_id === environmentId,
+            );
+            const start = after
+                ? matching.findIndex(({ id }) => id === after) + 1
+                : 0;
+            return json(200, { endpoints: matching.slice(start, start + 100) });
+        }
+        if (method === "POST") {
+            const { name, environment_id = defaultEnvironment.id } =
+                await requestBody(request);
+            if (!environments.has(environment_id)) return json(404, {});
             const endpoint = {
                 id: randomUUID(),
                 name,
                 ingest_key: `synthetic-${randomUUID()}`,
+                environment_id,
             };
             endpoints.set(endpoint.id, endpoint);
             return json(201, endpoint);
         }
+    }
+    const assignment = /^\/api\/endpoints\/([^/]+)\/environment$/.exec(path);
+    if (assignment && method === "PUT") {
+        const endpoint = endpoints.get(assignment[1]);
+        const { environment_id } = await requestBody(request);
+        if (!endpoint || !environments.has(environment_id))
+            return json(404, {});
+        endpoint.environment_id = environment_id;
+        response.writeHead(204);
+        return response.end();
     }
     const match = /^\/api\/endpoints\/([^/]+)\/destination$/.exec(path);
     if (match && endpoints.has(match[1])) {

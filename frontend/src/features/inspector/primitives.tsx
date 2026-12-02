@@ -102,15 +102,25 @@ export function Empty({
     title,
     children,
     action,
+    unavailable = false,
 }: {
     title: string;
     children: ReactNode;
     action?: ReactNode;
+    unavailable?: boolean;
 }) {
+    const Icon = unavailable ? AlertTriangle : Archive;
+
     return (
-        <div className="empty-state">
+        <div
+            className={
+                unavailable
+                    ? "empty-state empty-state-unavailable"
+                    : "empty-state"
+            }
+        >
             <span className="empty-icon">
-                <Archive size={21} aria-hidden="true" />
+                <Icon size={21} aria-hidden="true" />
             </span>
             <h2>{title}</h2>
             <p>{children}</p>

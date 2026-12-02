@@ -8,7 +8,7 @@ use crate::{capture::CapturedHeader, delivery::DeliveryState};
 
 const RECENT_EVENT_LIMIT: i64 = 50;
 const ENDPOINT_PAGE_LIMIT: i64 = 100;
-const MAX_ENDPOINT_NAME_CHARS: usize = 100;
+const MAX_NAME_CHARS: usize = 100;
 
 pub struct EventSummary {
     pub id: Uuid,
@@ -38,6 +38,7 @@ pub struct WebhookEndpoint {
     pub id: Uuid,
     pub name: String,
     pub ingest_key: String,
+    pub environment_id: Uuid,
 }
 
 pub struct InspectionStoreError;
@@ -57,6 +58,7 @@ impl From<InspectionStoreError> for InspectionError {
 pub trait InspectionStore: Send + Sync {
     fn list_recent(
         &self,
+        environment_id: Option<Uuid>,
         limit: i64,
     ) -> impl Future<Output = Result<Vec<EventSummary>, InspectionStoreError>> + Send;
 
@@ -77,6 +79,7 @@ pub trait InspectionStore: Send + Sync {
 
     fn list_endpoints(
         &self,
+        environment_id: Option<Uuid>,
         after: Option<Uuid>,
         limit: i64,
     ) -> impl Future<Output = Result<Vec<WebhookEndpoint>, InspectionStoreError>> + Send;
@@ -84,13 +87,17 @@ pub trait InspectionStore: Send + Sync {
     fn create_endpoint(
         &self,
         name: &str,
-    ) -> impl Future<Output = Result<WebhookEndpoint, InspectionStoreError>> + Send;
+        environment_id: Option<Uuid>,
+    ) -> impl Future<Output = Result<Option<WebhookEndpoint>, InspectionStoreError>> + Send;
 }
 
 pub async fn recent_events(
     store: &impl InspectionStore,
+    environment_id: Option<Uuid>,
 ) -> Result<Vec<EventSummary>, InspectionError> {
-    Ok(store.list_recent(RECENT_EVENT_LIMIT).await?)
+    Ok(store
+        .list_recent(environment_id, RECENT_EVENT_LIMIT)
+        .await?)
 }
 
 pub async fn event_details(
@@ -140,23 +147,32 @@ pub async fn original_body(
 
 pub async fn endpoints(
     store: &impl InspectionStore,
+    environment_id: Option<Uuid>,
     after: Option<Uuid>,
 ) -> Result<Vec<WebhookEndpoint>, InspectionError> {
-    Ok(store.list_endpoints(after, ENDPOINT_PAGE_LIMIT).await?)
+    Ok(store
+        .list_endpoints(environment_id, after, ENDPOINT_PAGE_LIMIT)
+        .await?)
 }
 
 pub async fn provision_endpoint(
     store: &impl InspectionStore,
     name: &str,
+    environment_id: Option<Uuid>,
 ) -> Result<WebhookEndpoint, InspectionError> {
+    let name = normalize_name(name).ok_or(InspectionError::InvalidEndpointName)?;
+    store
+        .create_endpoint(name, environment_id)
+        .await?
+        .ok_or(InspectionError::NotFound)
+}
+
+pub(crate) fn normalize_name(name: &str) -> Option<&str> {
     let name = name.trim();
-    if name.is_empty()
-        || name.chars().count() > MAX_ENDPOINT_NAME_CHARS
-        || name.chars().any(char::is_control)
-    {
-        return Err(InspectionError::InvalidEndpointName);
-    }
-    Ok(store.create_endpoint(name).await?)
+    (!name.is_empty()
+        && name.chars().count() <= MAX_NAME_CHARS
+        && !name.chars().any(char::is_control))
+    .then_some(name)
 }
 
 pub fn is_sensitive_header(name: &str) -> bool {

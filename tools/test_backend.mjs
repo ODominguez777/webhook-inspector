@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { copyFile, mkdir, mkdtemp, rmdir, unlink } from "node:fs/promises";
 import { createServer, request } from "node:http";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -63,6 +65,9 @@ const appEnv = {
   ...process.env,
   DATABASE_URL: scopedUrl.toString(),
   OPERATOR_API_TOKEN: token,
+  // The fixture exercises the operator API without a Supabase session.
+  SUPABASE_URL: "",
+  SUPABASE_PUBLISHABLE_KEY: "",
   APP_MODE: "operator",
   WEBHOOK_BIND_ADDR: "127.0.0.1:0",
   WEBHOOK_PRIVATE_DESTINATIONS: "127.0.0.1:" + downstreamPort,
@@ -143,15 +148,130 @@ function ingress(path, body, headers = [], method = "POST") {
   });
 }
 
+function migrate(cwd) {
+  const migration = spawnSync(binary, ["migrate"], { cwd, env: appEnv, encoding: "utf8", timeout: 20_000 });
+  assert.equal(migration.status, 0, "SQLx migration failed: " + (migration.stderr ?? migration.error?.message ?? ""));
+}
+
+async function migrateLegacy() {
+  const directory = await mkdtemp(resolve(tmpdir(), "webhook-legacy-"));
+  const migrations = resolve(directory, "migrations");
+  const files = [
+    "0001_create_webhook_capture_tables.sql",
+    "0002_index_recent_webhook_events.sql",
+    "0003_create_webhook_delivery_tables.sql",
+  ];
+  const copied = [];
+  await mkdir(migrations);
+  try {
+    for (const file of files) {
+      const target = resolve(migrations, file);
+      await copyFile(resolve(backend, "migrations", file), target);
+      copied.push(target);
+    }
+    migrate(directory);
+  } finally {
+    for (const file of copied) await unlink(file);
+    await rmdir(migrations);
+    await rmdir(directory);
+  }
+}
+
+async function verifyOrganization(legacyEndpoint, legacyEvent, legacyAttempt) {
+  await api("/api/environments", { authorize: false, status: 401 });
+  const initial = await (await api("/api/environments")).json();
+  assert.equal(initial.next_after, null);
+  const [unassigned] = initial.environments;
+  assert.equal(unassigned.name, "Unassigned");
+  const readEndpoints = async (id) => (await (await api(`/api/endpoints?environment_id=${id}`)).json()).endpoints;
+  const readEvents = async (id) => (await (await api(`/api/events?environment_id=${id}`)).json()).events;
+  const [legacy] = await readEndpoints(unassigned.id);
+  assert.equal(legacy.id, legacyEndpoint);
+  assert.equal(legacy.ingest_key, "legacy-organization-fixture");
+  assert.equal(legacy.environment_id, unassigned.id);
+  assert.equal((await readEvents(unassigned.id))[0].id, legacyEvent);
+
+  const createEnvironment = async (organization_name, project_name, name) =>
+    (await api("/api/environments", { method: "POST", data: { organization_name, project_name, name } })).json();
+  const created = await Promise.all(Array.from({ length: 6 }, () => createEnvironment(" Fixture company ", " Store ", " Production ")));
+  const [production] = created;
+  assert(created.every(({ id }) => id === production.id));
+  assert.equal(production.organization_name, "Fixture company");
+  assert.equal(production.project_name, "Store");
+  assert.equal(production.name, "Production");
+  const other = await createEnvironment("Another fixture company", "Store", "Production");
+  assert.notEqual(other.id, production.id);
+  assert.notEqual(other.project_id, production.project_id);
+  const issuer = "https://fixture.supabase.co/auth/v1";
+  const admin = randomUUID();
+  const developer = randomUUID();
+  const outsider = randomUUID();
+  sql(`INSERT INTO webhook_organization_memberships VALUES
+    ('${issuer}', '${admin}', '${production.organization_id}', 'administrator'),
+    ('${issuer}', '${developer}', '${production.organization_id}', 'developer');
+    INSERT INTO webhook_environment_grants VALUES
+    ('${issuer}', '${developer}', '${production.organization_id}', '${production.id}');`);
+  function allowed(subject, aal, environment, write, actorIssuer = issuer) {
+    const actor = JSON.stringify({ issuer: actorIssuer, subject, aal });
+    return sql(`SELECT webhook_can_access_environment('${actor}', '${environment}', ${write})`) === "t";
+  }
+  assert.equal(allowed(admin, "aal1", production.id, false), false);
+  assert.equal(allowed(admin, "aal2", production.id, true), true);
+  assert.equal(allowed(admin, "aal2", other.id, false), false);
+  assert.equal(allowed(admin, "aal2", production.id, true, "https://other.supabase.co/auth/v1"), false);
+  assert.equal(allowed(outsider, "aal2", production.id, false), false);
+  assert.equal(allowed(developer, "aal1", production.id, false), true);
+  assert.equal(allowed(developer, "aal2", production.id, true), false);
+  assert.equal(allowed(developer, "aal1", other.id, false), false);
+  const scopedOnLegacy = await fetch(service.url + "/api/events", {
+    headers: { ...operator, "X-Inspector-Session": "fixture-session" },
+  });
+  assert.equal(scopedOnLegacy.status, 503);
+  await api("/api/environments", { method: "POST", data: { organization_name: " ", project_name: "Store", name: "Test" }, status: 400 });
+  const assignment = `/api/endpoints/${legacy.id}/environment`;
+  const move = (environment_id, status, authorize = true) => api(assignment, { method: "PUT", data: { environment_id }, status, authorize });
+  await move(production.id, 401, false);
+  await move(randomUUID(), 404);
+  await move(production.id, 204);
+  assert.deepEqual(await readEndpoints(unassigned.id), []);
+  const [assigned] = await readEndpoints(production.id);
+  assert.deepEqual(assigned, { ...legacy, environment_id: production.id });
+  assert.deepEqual(await readEvents(unassigned.id), []);
+  assert.deepEqual(await readEvents(other.id), []);
+  assert.equal((await readEvents(production.id))[0].id, legacyEvent);
+  assert.deepEqual(Buffer.from(await (await api(`/api/events/${legacyEvent}/body`)).arrayBuffer()), Buffer.from([0, 255, 128]));
+  const { attempts } = await (await api(`/api/events/${legacyEvent}/attempts`)).json();
+  assert.equal(attempts[0].id, legacyAttempt);
+  assert.equal(attempts[0].response_status, 204);
+  assert.equal(await ingress(`/webhooks/${legacy.ingest_key}`, Buffer.from("still valid")), 202);
+  assert.equal((await readEvents(production.id)).length, 2);
+  const newEndpoint = await (await api("/api/endpoints", { method: "POST", data: { name: "New fixture", environment_id: other.id }, status: 201 })).json();
+  assert.equal(newEndpoint.environment_id, other.id);
+  await api("/api/endpoints", { method: "POST", data: { name: "Missing scope", environment_id: randomUUID() }, status: 404 });
+  await api("/api/events?environment_id=invalid", { status: 400 });
+  sql(`INSERT INTO webhook_environments (project_id, name) SELECT '${other.project_id}', 'Page fixture ' || i FROM generate_series(1, 100) AS i`);
+  const first = await (await api("/api/environments")).json();
+  assert.equal(first.environments.length, 100);
+  assert.equal(first.next_after, first.environments.at(-1).id);
+  const second = await (await api(`/api/environments?after=${first.next_after}`)).json();
+  assert.equal(second.environments.length, 3);
+  assert.equal(second.next_after, null);
+  assert(second.environments.every(({ id }) => !first.environments.some((row) => row.id === id)));
+}
+
 async function main() {
   let schemaCreated = false;
   try {
     sql("CREATE SCHEMA " + schema, false);
     schemaCreated = true;
-    const migration = spawnSync(binary, ["migrate"], { cwd: backend, env: appEnv, encoding: "utf8", timeout: 20_000 });
-    assert.equal(migration.status, 0, "SQLx migration failed: " + (migration.stderr ?? migration.error?.message ?? ""));
+    await migrateLegacy();
+    const legacyEndpoint = sql("INSERT INTO webhook_endpoints (name, ingest_key) VALUES ('Legacy fixture', 'legacy-organization-fixture') RETURNING id");
+    const legacyEvent = sql(`INSERT INTO webhook_events (endpoint_id, method, request_target, headers, body) VALUES ('${legacyEndpoint}', 'POST', '/webhooks/legacy-organization-fixture', '[]', decode('00ff80', 'hex')) RETURNING id`);
+    const legacyAttempt = sql(`INSERT INTO webhook_delivery_attempts (event_id, trigger, destination_url, state, started_at, finished_at, response_status) VALUES ('${legacyEvent}', 'forward', 'https://legacy-fixture.example.test/webhooks', 'succeeded', now(), now(), 204) RETURNING id`);
+    migrate(backend);
     service = await launch();
     await api("/health", { authorize: false });
+    await verifyOrganization(legacyEndpoint, legacyEvent, legacyAttempt);
     await api("/api/events", { authorize: false, status: 401 });
     await api("/api/endpoints", { authorize: false, method: "POST", data: { name: "Unauthorized" }, status: 401 });
     const endpoint = await (await api("/api/endpoints", { method: "POST", data: { name: "Release fixture" }, status: 201 })).json();

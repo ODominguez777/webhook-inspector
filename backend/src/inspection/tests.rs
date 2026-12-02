@@ -18,6 +18,7 @@ use super::*;
 
 const EVENT_ID: &str = "00000000-0000-0000-0000-000000000001";
 const ENDPOINT_ID: &str = "00000000-0000-0000-0000-000000000002";
+const ENVIRONMENT_ID: &str = "00000000-0000-4000-8000-000000000003";
 const COMPRESSED_ID: &str = "00000000-0000-0000-0000-000000000003";
 const EMPTY_ID: &str = "00000000-0000-0000-0000-000000000004";
 const BINARY_ID: &str = "00000000-0000-0000-0000-000000000005";
@@ -28,7 +29,11 @@ const INGEST_KEY: &str = "fixture-ingest-key";
 struct TestStore(Arc<AtomicUsize>);
 
 impl InspectionStore for TestStore {
-    async fn list_recent(&self, limit: i64) -> Result<Vec<EventSummary>, InspectionStoreError> {
+    async fn list_recent(
+        &self,
+        _: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<EventSummary>, InspectionStoreError> {
         assert_eq!(limit, 50);
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(vec![
@@ -83,6 +88,7 @@ impl InspectionStore for TestStore {
 
     async fn list_endpoints(
         &self,
+        _: Option<Uuid>,
         after: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<WebhookEndpoint>, InspectionStoreError> {
@@ -95,8 +101,12 @@ impl InspectionStore for TestStore {
         }
     }
 
-    async fn create_endpoint(&self, name: &str) -> Result<WebhookEndpoint, InspectionStoreError> {
-        Ok(endpoint(name))
+    async fn create_endpoint(
+        &self,
+        name: &str,
+        _: Option<Uuid>,
+    ) -> Result<Option<WebhookEndpoint>, InspectionStoreError> {
+        Ok(Some(endpoint(name)))
     }
 }
 
@@ -122,6 +132,7 @@ fn endpoint(name: &str) -> WebhookEndpoint {
         id: Uuid::from_u128(2),
         name: name.to_owned(),
         ingest_key: INGEST_KEY.to_owned(),
+        environment_id: ENVIRONMENT_ID.parse().unwrap(),
     }
 }
 
@@ -341,7 +352,7 @@ async fn missing_events_return_not_found_across_inspection_routes() {
 async fn endpoint_configuration_returns_the_operator_ingest_key() {
     let list = request("GET", "/api/endpoints".into(), String::new(), true).await;
     assert_eq!(list.status(), StatusCode::OK);
-    let endpoint = json!({"id": ENDPOINT_ID, "name": "Deploy", "ingest_key": INGEST_KEY});
+    let endpoint = json!({"id": ENDPOINT_ID, "name": "Deploy", "ingest_key": INGEST_KEY, "environment_id": ENVIRONMENT_ID});
     assert_eq!(response_json(list).await, json!({"endpoints": [&endpoint]}));
 
     let created = request(

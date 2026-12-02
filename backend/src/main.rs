@@ -1,6 +1,8 @@
 mod capture;
 mod delivery;
 mod inspection;
+mod organization;
+mod supabase;
 
 use std::{env, net::SocketAddr, path::Path, sync::Arc};
 
@@ -85,12 +87,23 @@ async fn run() -> StartupResult<()> {
     };
 
     let pool = connect_database().await?;
+    let supabase = supabase::SupabaseAuth::from_env(pool.clone())?;
+    if supabase.is_some() && operator_token.is_none() {
+        return Err("Supabase operator access requires OPERATOR_API_TOKEN".into());
+    }
     let store = PostgresWebhookStore::new(pool);
     let sender = Arc::new(HttpDelivery::from_allowlist(&allowed_destinations)?);
     let delivery = DeliveryService::new(Arc::new(store.clone()), sender);
     let operator_routes = inspection::operator_routes(store.clone())
         .merge(delivery::routes(delivery.clone()))
+        .merge(organization::routes(store.clone()))
         .layer(DefaultBodyLimit::max(16 * 1024));
+    let operator_routes = match supabase {
+        Some(auth) => auth.protect(operator_routes),
+        None => operator_routes.route_layer(axum::middleware::from_fn(
+            supabase::reject_individual_session,
+        )),
+    };
     let app = app
         .merge(capture::routes(store, body_limit))
         .merge(inspection::protect(operator_routes, operator_token));

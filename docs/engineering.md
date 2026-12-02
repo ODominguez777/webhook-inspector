@@ -22,18 +22,38 @@ The local server listens on `127.0.0.1:3001`. Check `GET /health` after startup.
 
 Set `OPERATOR_API_TOKEN` to a randomly generated 64-character hexadecimal token in the ignored backend `.env` or process environment. The operator API is disabled when the variable is absent. A malformed configured token causes a startup error.
 
+### GitHub operator access
+
+Apply the backend migrations before switching operator login. Set `SUPABASE_URL` to the HTTPS project origin and `SUPABASE_PUBLISHABLE_KEY` to its publishable key in the backend environment. Set `OPERATOR_AUTH=supabase` in the frontend environment and provide the same project values there. The frontend also accepts the `NEXT_PUBLIC_SUPABASE_*` equivalents in local development. In Compose, put the three settings in `.env.compose`. Keep the matching `OPERATOR_API_TOKEN` on both services.
+
+The GitHub account signs in at `/auth/github`. To grant access, use the user's UUID from Supabase **Authentication → Users** and the intended organization UUID from `webhook_organizations`. Use the database migration or administrator role to add the membership.
+
+```sql
+INSERT INTO webhook_organization_memberships (issuer, subject, organization_id, role)
+VALUES ('https://<project-ref>.supabase.co/auth/v1',
+        '<supabase-user-uuid>', '<organization-uuid>', 'administrator');
+```
+
+An administrator completes TOTP before accessing that organization's data. Maintainers and developers need explicit rows in `webhook_environment_grants` for their own organization. Maintainers can operate on those environments. Developers can read events, payloads and attempt history. Removing a membership removes its environment grants and takes effect on subsequent requests. In GitHub mode, environment creation targets an existing organization and endpoint moves stay within that organization.
+
+After GitHub sign-in, an existing authenticator goes directly to the code prompt. First-time setup displays the Supabase QR code and a manual setup key. Sign-in redirects to the inspector once the session check allows access and any enrolled authenticator has been verified. Axum's session check continues to return HTTP 403 for denied sessions and supplies `X-Inspector-Access: mfa-required` when completing MFA can unlock the membership.
+
+Next.js sends the current Supabase access token alongside the internal service token. Axum verifies it against the configured Supabase Auth service, checks its issuer and user ID, and requires an eligible membership. The legacy password mode is available for existing installations that have not configured Supabase in either service.
+
 Send the token in the `Authorization: Bearer <token>` header. Keep it server-side and use HTTPS outside local development. Operator responses carry `Cache-Control: no-store`.
 
 | Method and route | Behavior |
 | --- | --- |
-| `GET /api/events` | Return the latest 50 event summaries, newest first. |
+| `GET /api/events` | Return the latest 50 event summaries, newest first. Pass `environment_id` to filter before applying the limit. |
 | `GET /api/events/{id}` | Return event metadata and redacted or byte-safe header values. |
 | `GET /api/events/{id}/payload` | Return a text preview or a binary or empty indicator. |
 | `GET /api/events/{id}/body` | Download the original bytes as an attachment. |
 | `GET /api/events/{id}/attempts` | Return up to 100 attempts. Follow `next_before` with `?before={id}` for earlier entries. |
 | `POST /api/events/{id}/replay` | Queue or return an attempt for a JSON `replay_key` UUID. A fresh key with no enabled destination returns `409`. |
-| `GET /api/endpoints`, `POST /api/endpoints` | List endpoints or provision one with a JSON `name`. Use `?after={id}` for another endpoint page. |
+| `GET /api/endpoints`, `POST /api/endpoints` | List endpoints or provision one with a JSON `name`. Use `?after={id}` for another endpoint page. An optional `environment_id` filters the list or assigns the new endpoint. |
 | `GET /api/endpoints/{id}/destination`, `PUT /api/endpoints/{id}/destination` | Read or save a destination with JSON `url` and `enabled`. |
+| `PUT /api/endpoints/{id}/environment` | Move an endpoint with a JSON `environment_id`. Its URL and event history are preserved. |
+| `GET /api/environments`, `POST /api/environments` | List environments with their application and organization, or create a grouping with `organization_name`, `project_name`, and `name`. Follow `next_after` with `?after={id}` for another page. |
 
 ## Commands and merge checks
 

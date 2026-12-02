@@ -31,6 +31,7 @@ export default defineConfig({
             env: {
                 ...shared,
                 APP_MODE: "operator",
+                OPERATOR_AUTH: "password",
                 APP_ORIGIN: operator,
                 BACKEND_URL: fixture,
                 PUBLIC_WEBHOOK_BASE_URL: fixture,

@@ -17,9 +17,15 @@ export function useResource<T>(
         interval?: number;
         revision?: number;
         onExpired?: () => void;
+        load?: (path: string, options: { signal: AbortSignal }) => Promise<T>;
     } = {},
 ) {
-    const { interval = 0, revision = 0, onExpired } = options;
+    const {
+        interval = 0,
+        revision = 0,
+        onExpired,
+        load = request<T>,
+    } = options;
     const [resource, setResource] = useState<Resource<T>>({ path });
     const [retry, setRetry] = useState(0);
     const expire = useEffectEvent(() => onExpired?.());
@@ -30,7 +36,7 @@ export function useResource<T>(
         async function refresh(background = false) {
             try {
                 if (!background || document.visibilityState === "visible") {
-                    const data = await request<T>(path, {
+                    const data = await load(path, {
                         signal: controller.signal,
                     });
                     if (!controller.signal.aborted)
@@ -56,7 +62,7 @@ export function useResource<T>(
             controller.abort();
             clearTimeout(timer);
         };
-    }, [path, retry, revision, interval]);
+    }, [path, retry, revision, interval, load]);
     const current = resource.path === path ? resource : { path };
     return {
         ...current,

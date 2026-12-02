@@ -117,6 +117,11 @@ struct EventList {
     events: Vec<EventListItem>,
 }
 
+#[derive(Deserialize)]
+struct EventFilter {
+    environment_id: Option<Uuid>,
+}
+
 #[derive(Serialize)]
 struct EventListItem {
     id: Uuid,
@@ -145,8 +150,11 @@ impl From<EventSummary> for EventListItem {
 
 async fn list_events<S: InspectionStore>(
     State(store): State<S>,
+    Query(filter): Query<EventFilter>,
 ) -> Result<Json<EventList>, StatusCode> {
-    let events = recent_events(&store).await.map_err(inspection_status)?;
+    let events = recent_events(&store, filter.environment_id)
+        .await
+        .map_err(inspection_status)?;
     Ok(Json(EventList {
         events: events.into_iter().map(EventListItem::from).collect(),
     }))
@@ -253,6 +261,7 @@ struct EndpointItem {
     id: Uuid,
     name: String,
     ingest_key: String,
+    environment_id: Uuid,
 }
 
 impl From<WebhookEndpoint> for EndpointItem {
@@ -261,12 +270,14 @@ impl From<WebhookEndpoint> for EndpointItem {
             id: endpoint.id,
             name: endpoint.name,
             ingest_key: endpoint.ingest_key,
+            environment_id: endpoint.environment_id,
         }
     }
 }
 
 #[derive(Deserialize)]
 struct EndpointPage {
+    environment_id: Option<Uuid>,
     after: Option<Uuid>,
 }
 
@@ -274,7 +285,7 @@ async fn list_endpoints<S: InspectionStore>(
     State(store): State<S>,
     Query(page): Query<EndpointPage>,
 ) -> Result<Json<EndpointList>, StatusCode> {
-    let endpoints = endpoints(&store, page.after)
+    let endpoints = endpoints(&store, page.environment_id, page.after)
         .await
         .map_err(inspection_status)?;
     Ok(Json(EndpointList {
@@ -285,20 +296,25 @@ async fn list_endpoints<S: InspectionStore>(
 #[derive(Deserialize)]
 struct EndpointRequest {
     name: String,
+    environment_id: Option<Uuid>,
 }
 
 async fn create_endpoint<S: InspectionStore>(
     State(store): State<S>,
     body: Result<Json<EndpointRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<EndpointItem>), StatusCode> {
-    let Json(request) = body.map_err(|error| match error.status() {
-        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-        status => status,
-    })?;
-    let endpoint = provision_endpoint(&store, &request.name)
+    let Json(request) = body.map_err(json_status)?;
+    let endpoint = provision_endpoint(&store, &request.name, request.environment_id)
         .await
         .map_err(inspection_status)?;
     Ok((StatusCode::CREATED, Json(endpoint.into())))
+}
+
+pub(crate) fn json_status(error: JsonRejection) -> StatusCode {
+    match error.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        status => status,
+    }
 }
 
 fn inspection_status(error: InspectionError) -> StatusCode {

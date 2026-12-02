@@ -9,7 +9,7 @@ use webhook_core::delivery::{
     DeliveryStoreError, DeliveryTrigger, ForwardDestination, OutboundEvent, ReplayAttempt,
 };
 
-use crate::{inspection::decode_headers, postgres::PostgresWebhookStore};
+use crate::{access::actor, inspection::decode_headers, postgres::PostgresWebhookStore};
 
 type AttemptRow = (
     Uuid,
@@ -35,9 +35,11 @@ impl DeliveryStore for PostgresWebhookStore {
             "SELECT destination.url, destination.enabled
              FROM webhook_endpoints AS endpoint
              LEFT JOIN webhook_forward_destinations AS destination ON endpoint.id = destination.endpoint_id
-             WHERE endpoint.id = $1",
+             WHERE endpoint.id = $1
+               AND webhook_can_access_environment($2, endpoint.environment_id, true)",
         )
         .bind(endpoint_id)
+        .bind(actor())
         .fetch_optional(&self.pool)
         .await
         .map_err(store_error)?
@@ -56,12 +58,15 @@ impl DeliveryStore for PostgresWebhookStore {
         let (url, enabled) = sqlx::query_as(
             "INSERT INTO webhook_forward_destinations (endpoint_id, url, enabled)
              SELECT id, $2, $3 FROM webhook_endpoints WHERE id = $1
+               AND webhook_can_access_environment($4, environment_id, true)
+             FOR UPDATE
              ON CONFLICT (endpoint_id) DO UPDATE SET url = excluded.url, enabled = excluded.enabled
              RETURNING url, enabled",
         )
         .bind(endpoint_id)
         .bind(destination.url)
         .bind(destination.enabled)
+        .bind(actor())
         .fetch_optional(&self.pool)
         .await
         .map_err(store_error)?
@@ -81,10 +86,12 @@ impl DeliveryStore for PostgresWebhookStore {
              FROM webhook_events AS event
              LEFT JOIN webhook_delivery_attempts AS cursor_attempt
                 ON cursor_attempt.event_id = event.id AND cursor_attempt.id = $2
-             WHERE event.id = $1",
+             WHERE event.id = $1
+               AND webhook_can_access_endpoint($3, event.endpoint_id, false)",
         )
         .bind(event_id)
         .bind(before)
+        .bind(actor())
         .fetch_optional(&self.pool)
         .await
         .map_err(store_error)?
@@ -98,6 +105,8 @@ impl DeliveryStore for PostgresWebhookStore {
                     response_status, error_kind
              FROM webhook_delivery_attempts
              WHERE event_id = $1
+               AND EXISTS (SELECT 1 FROM webhook_events AS event WHERE event.id = $1
+                           AND webhook_can_access_endpoint($5, event.endpoint_id, false))
                AND ($2::timestamptz IS NULL OR (queued_at, id) < ($2, $3))
              ORDER BY queued_at DESC, id DESC
              LIMIT $4",
@@ -106,6 +115,7 @@ impl DeliveryStore for PostgresWebhookStore {
         .bind(cursor_time)
         .bind(before)
         .bind(limit)
+        .bind(actor())
         .fetch_all(&self.pool)
         .await
         .map_err(store_error)?;
@@ -124,13 +134,19 @@ impl DeliveryStore for PostgresWebhookStore {
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(store_error)?;
-        let endpoint_id: Uuid =
-            sqlx::query_scalar("SELECT endpoint_id FROM webhook_events WHERE id = $1 FOR UPDATE")
-                .bind(event_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(store_error)?
-                .ok_or(DeliveryStoreError::NotFound)?;
+        let endpoint_id: Uuid = sqlx::query_scalar(
+            "SELECT endpoint.id FROM webhook_events AS event
+                JOIN webhook_endpoints AS endpoint ON endpoint.id = event.endpoint_id
+                WHERE event.id = $1
+                  AND webhook_can_access_environment($2, endpoint.environment_id, true)
+                FOR UPDATE OF event, endpoint",
+        )
+        .bind(event_id)
+        .bind(actor())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(store_error)?
+        .ok_or(DeliveryStoreError::NotFound)?;
 
         let existing = sqlx::query_as(
             "SELECT id, state FROM webhook_delivery_attempts WHERE event_id = $1 AND replay_key = $2",

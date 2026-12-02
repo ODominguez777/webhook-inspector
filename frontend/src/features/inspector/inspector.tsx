@@ -21,6 +21,7 @@ import { eventUrl, type EventSummary, uuidPattern } from "@/lib/contracts";
 import { errorMessage, request } from "./api";
 import { useResource } from "./data";
 import { Detail } from "./detail";
+import { EnvironmentOptions, useEnvironments } from "./environments";
 import {
     Brand,
     Empty,
@@ -60,10 +61,14 @@ export function Inspector({
 }) {
     const { path, eventId, follow } = useEventPath();
     const expire = useCallback(() => window.location.replace(path), [path]);
-    const events = useResource<{ events: EventSummary[] }>("/api/events", {
-        interval: 4500,
-        onExpired: expire,
-    });
+    const environments = useEnvironments(demo, expire);
+    const [environmentId, setEnvironmentId] = useState("");
+    const events = useResource<{ events: EventSummary[] }>(
+        environmentId
+            ? `/api/events?environment_id=${encodeURIComponent(environmentId)}`
+            : "/api/events",
+        { interval: 4500, onExpired: expire },
+    );
     const [settings, setSettings] = useState<{ id?: string } | null>(null);
     const [configRevision, setConfigRevision] = useState(0);
     const [loggingOut, setLoggingOut] = useState(false);
@@ -72,6 +77,11 @@ export function Inspector({
     const summaryList = events.data?.events ?? [];
     const selected = eventId ?? summaryList[0]?.id;
     const summary = summaryList.find(({ id }) => id === selected);
+
+    function openSettings(id?: string) {
+        if (environments.data) environments.refresh();
+        setSettings({ id });
+    }
 
     async function signOut() {
         setLoggingOut(true);
@@ -132,7 +142,7 @@ export function Inspector({
                                 aria-label="Endpoint settings"
                                 title="Endpoint settings"
                                 onClick={() =>
-                                    setSettings({ id: summary?.endpoint_id })
+                                    openSettings(summary?.endpoint_id)
                                 }
                             >
                                 <Settings2 size={16} aria-hidden="true" />{" "}
@@ -191,6 +201,42 @@ export function Inspector({
                             <RefreshCw size={17} aria-hidden="true" />
                         </button>
                     </div>
+                    {!demo && (
+                        <div className="environment-filter">
+                            <label htmlFor="event-environment">
+                                Filter by environment
+                            </label>
+                            <select
+                                id="event-environment"
+                                value={environmentId}
+                                disabled={environments.items.length === 0}
+                                onChange={(event) => {
+                                    setEnvironmentId(event.target.value);
+                                    if (eventId)
+                                        window.history.replaceState(
+                                            null,
+                                            "",
+                                            "/",
+                                        );
+                                }}
+                            >
+                                <option value="">
+                                    {environments.loading &&
+                                    environments.items.length === 0
+                                        ? "Loading environments…"
+                                        : "All environments"}
+                                </option>
+                                <EnvironmentOptions
+                                    environments={environments.items}
+                                />
+                            </select>
+                            {environments.error && (
+                                <ErrorMessage onRetry={environments.refresh}>
+                                    {environments.error}
+                                </ErrorMessage>
+                            )}
+                        </div>
+                    )}
                     <div className="rail-divider">
                         <span>Incoming requests</span>
                         <span>UTC</span>
@@ -264,7 +310,9 @@ export function Inspector({
                             </nav>
                         ) : (
                             <div className="rail-empty">
-                                No requests captured yet.
+                                {environmentId
+                                    ? "No requests captured in this environment."
+                                    : "No requests captured yet."}
                             </div>
                         )
                     ) : (
@@ -299,7 +347,7 @@ export function Inspector({
                             }}
                             onReplay={events.refresh}
                             onExpired={expire}
-                            onSettings={(id) => setSettings({ id })}
+                            onSettings={openSettings}
                         />
                     ) : events.data ? (
                         <Empty
@@ -308,7 +356,7 @@ export function Inspector({
                                 !demo && (
                                     <button
                                         className="button button-primary"
-                                        onClick={() => setSettings({})}
+                                        onClick={() => openSettings()}
                                     >
                                         <Settings2
                                             size={16}
@@ -319,12 +367,14 @@ export function Inspector({
                                 )
                             }
                         >
-                            Create an endpoint and send your first webhook. New
-                            requests will appear here.
+                            {environmentId
+                                ? "Requests captured by endpoints in this environment will appear here."
+                                : "Create an endpoint and send your first webhook. New requests will appear here."}
                         </Empty>
                     ) : events.error ? (
                         <Empty
                             title="Events unavailable"
+                            unavailable
                             action={
                                 <button
                                     className="button"
@@ -347,6 +397,8 @@ export function Inspector({
             {settings && !demo && (
                 <Settings
                     endpointId={settings.id}
+                    environments={environments}
+                    environmentId={environmentId}
                     webhookBase={webhookBase}
                     onChanged={() => {
                         setConfigRevision((value) => value + 1);

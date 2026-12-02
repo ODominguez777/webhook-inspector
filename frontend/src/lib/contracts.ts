@@ -40,7 +40,21 @@ export type Attempt = {
 
 export type AttemptsPage = { attempts: Attempt[]; next_before: string | null };
 
-export type Endpoint = { id: string; name: string; ingest_key: string };
+export type Environment = {
+    id: string;
+    name: string;
+    project_id: string;
+    project_name: string;
+    organization_id: string;
+    organization_name: string;
+};
+
+export type Endpoint = {
+    id: string;
+    name: string;
+    ingest_key: string;
+    environment_id: string;
+};
 export type Destination = { url: string; enabled: boolean };
 export type ReplayResponse = Pick<Attempt, "id" | "state">;
 

@@ -2,6 +2,11 @@ import { cookies } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { Inspector } from "@/features/inspector/inspector";
 import { eventUrl, uuidPattern } from "@/lib/contracts";
+import {
+    inspectorSessionAccess,
+    operatorAccessToken,
+    supabaseOperatorMode,
+} from "@/lib/server/github-auth";
 import { appMode, getSession, sessionName } from "@/lib/server/session";
 
 export default async function InspectorPage({
@@ -20,8 +25,14 @@ export default async function InspectorPage({
     )
         notFound();
     const mode = appMode();
-    const token = (await cookies()).get(sessionName(mode))?.value;
-    if (!getSession(token, mode)) {
+    if (supabaseOperatorMode()) {
+        const token = await operatorAccessToken(false);
+        if (!token) redirect("/auth/github");
+        if ((await inspectorSessionAccess(token)) !== "allowed")
+            redirect("/auth/github");
+    } else if (
+        !getSession((await cookies()).get(sessionName(mode))?.value, mode)
+    ) {
         const returnTo = encodeURIComponent(view ? eventUrl(view[1]) : "/");
         redirect(
             mode === "demo"
