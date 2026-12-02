@@ -1,28 +1,181 @@
 use std::future::Future;
 
+use bytes::Bytes;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::{capture::CapturedHeader, delivery::DeliveryState};
+
 const RECENT_EVENT_LIMIT: i64 = 50;
+const ENDPOINT_PAGE_LIMIT: i64 = 100;
+const MAX_ENDPOINT_NAME_CHARS: usize = 100;
 
 pub struct EventSummary {
     pub id: Uuid,
     pub endpoint_id: Uuid,
     pub method: String,
     pub received_at: OffsetDateTime,
+    pub delivery_state: Option<DeliveryState>,
 }
 
-pub struct InspectionError;
+pub struct EventDetails {
+    pub summary: EventSummary,
+    pub headers: Vec<CapturedHeader>,
+}
+
+pub struct StoredPayload {
+    pub body: Bytes,
+    pub headers: Vec<CapturedHeader>,
+}
+
+pub enum PayloadPreview {
+    Text(String),
+    Binary(usize),
+    Empty,
+}
+
+pub struct WebhookEndpoint {
+    pub id: Uuid,
+    pub name: String,
+    pub ingest_key: String,
+}
+
+pub struct InspectionStoreError;
+
+pub enum InspectionError {
+    NotFound,
+    InvalidEndpointName,
+    Storage,
+}
+
+impl From<InspectionStoreError> for InspectionError {
+    fn from(_: InspectionStoreError) -> Self {
+        Self::Storage
+    }
+}
 
 pub trait InspectionStore: Send + Sync {
     fn list_recent(
         &self,
         limit: i64,
-    ) -> impl Future<Output = Result<Vec<EventSummary>, InspectionError>> + Send;
+    ) -> impl Future<Output = Result<Vec<EventSummary>, InspectionStoreError>> + Send;
+
+    fn read_event(
+        &self,
+        id: Uuid,
+    ) -> impl Future<Output = Result<Option<EventDetails>, InspectionStoreError>> + Send;
+
+    fn read_payload(
+        &self,
+        id: Uuid,
+    ) -> impl Future<Output = Result<Option<StoredPayload>, InspectionStoreError>> + Send;
+
+    fn read_body(
+        &self,
+        id: Uuid,
+    ) -> impl Future<Output = Result<Option<Bytes>, InspectionStoreError>> + Send;
+
+    fn list_endpoints(
+        &self,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<WebhookEndpoint>, InspectionStoreError>> + Send;
+
+    fn create_endpoint(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<WebhookEndpoint, InspectionStoreError>> + Send;
 }
 
 pub async fn recent_events(
     store: &impl InspectionStore,
 ) -> Result<Vec<EventSummary>, InspectionError> {
-    store.list_recent(RECENT_EVENT_LIMIT).await
+    Ok(store.list_recent(RECENT_EVENT_LIMIT).await?)
+}
+
+pub async fn event_details(
+    store: &impl InspectionStore,
+    id: Uuid,
+) -> Result<EventDetails, InspectionError> {
+    store.read_event(id).await?.ok_or(InspectionError::NotFound)
+}
+
+pub async fn preview_payload(
+    store: &impl InspectionStore,
+    id: Uuid,
+) -> Result<PayloadPreview, InspectionError> {
+    let payload = store
+        .read_payload(id)
+        .await?
+        .ok_or(InspectionError::NotFound)?;
+    if payload.body.is_empty() {
+        return Ok(PayloadPreview::Empty);
+    }
+    if !payload.headers.iter().any(has_content_encoding)
+        && let Ok(text) = std::str::from_utf8(&payload.body)
+        && text
+            .chars()
+            .all(|character| !character.is_control() || matches!(character, '\r' | '\n' | '\t'))
+    {
+        return Ok(PayloadPreview::Text(text.to_owned()));
+    }
+    Ok(PayloadPreview::Binary(payload.body.len()))
+}
+
+fn has_content_encoding(header: &CapturedHeader) -> bool {
+    header.name.eq_ignore_ascii_case("content-encoding")
+        && !std::str::from_utf8(&header.value).is_ok_and(|value| {
+            value
+                .split(',')
+                .all(|encoding| encoding.trim().eq_ignore_ascii_case("identity"))
+        })
+}
+
+pub async fn original_body(
+    store: &impl InspectionStore,
+    id: Uuid,
+) -> Result<Bytes, InspectionError> {
+    store.read_body(id).await?.ok_or(InspectionError::NotFound)
+}
+
+pub async fn endpoints(
+    store: &impl InspectionStore,
+    after: Option<Uuid>,
+) -> Result<Vec<WebhookEndpoint>, InspectionError> {
+    Ok(store.list_endpoints(after, ENDPOINT_PAGE_LIMIT).await?)
+}
+
+pub async fn provision_endpoint(
+    store: &impl InspectionStore,
+    name: &str,
+) -> Result<WebhookEndpoint, InspectionError> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > MAX_ENDPOINT_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
+        return Err(InspectionError::InvalidEndpointName);
+    }
+    Ok(store.create_endpoint(name).await?)
+}
+
+pub fn is_sensitive_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "authorization",
+        "authentication",
+        "cookie",
+        "credential",
+        "hmac",
+        "token",
+        "secret",
+        "password",
+        "signature",
+        "key",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+        || name
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|part| matches!(part, "auth" | "jwt" | "session" | "sig"))
 }

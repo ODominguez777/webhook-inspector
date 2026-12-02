@@ -96,3 +96,61 @@ architecture:
 
 # Run the backend CI checks. Coverage runs the workspace's executable tests.
 ci: check lint audit unused-deps doctest coverage
+
+# Build the backend test executable before exercising PostgreSQL and real HTTP.
+[working-directory: "backend"]
+_integration-build:
+    cargo build --locked --bin webhook-inspector
+
+# Run release integration tests in an isolated schema in TEST_DATABASE_URL.
+test-integration: _integration-build
+    node tools/test_backend.mjs
+
+# Run the Next.js development server with frontend/.env.local.
+[working-directory: "frontend"]
+frontend-dev:
+    npm run dev
+
+# Build the Next.js application for production.
+[working-directory: "frontend"]
+frontend-build:
+    npm run build
+
+# Run the frontend checks and component tests.
+[working-directory: "frontend"]
+frontend-check:
+    npm run format:check
+    npm run lint
+    npm run typecheck
+    npm run knip
+    npm test
+    npm audit --omit=dev --audit-level=high
+
+# Exercise the production build in Playwright.
+[working-directory: "frontend"]
+test-browser: frontend-build
+    npm run test:e2e
+
+# Exercise both running deployments and a controlled HTTP receiver in Chromium.
+test-browser-live:
+    node tools/smoke_browser.mjs
+
+# Build both production images without starting services.
+compose-build:
+    docker compose --env-file .env.compose build
+
+# Start PostgreSQL, apply migrations, and start both production app services.
+compose-up:
+    docker compose --env-file .env.compose up --build --detach --wait
+
+# Stop the operator deployment and preserve the database volume.
+compose-down:
+    docker compose --env-file .env.compose down
+
+# Start the isolated demo frontend.
+demo-up:
+    docker compose --env-file .env.demo -f compose.demo.yml -p webhook-inspector-demo up --build --detach --wait
+
+# Stop the demo frontend.
+demo-down:
+    docker compose --env-file .env.demo -f compose.demo.yml -p webhook-inspector-demo down

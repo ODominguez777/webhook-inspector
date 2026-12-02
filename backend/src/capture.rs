@@ -8,13 +8,13 @@ use axum::{
 
 use webhook_core::capture::{CaptureError, CaptureStore, CapturedHeader, CapturedRequest, record};
 
-const MAX_CAPTURE_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_CAPTURE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-pub(crate) fn routes<S: CaptureStore + Clone + 'static>(store: S) -> Router {
+pub(crate) fn routes<S: CaptureStore + Clone + 'static>(store: S, body_limit: usize) -> Router {
     Router::new()
         .route(
             "/webhooks/{ingest_key}",
-            any(capture::<S>).layer(DefaultBodyLimit::max(MAX_CAPTURE_BODY_BYTES)),
+            any(capture::<S>).layer(DefaultBodyLimit::max(body_limit)),
         )
         .with_state(store)
 }

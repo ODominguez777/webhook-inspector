@@ -2,25 +2,37 @@ use std::env::{self, VarError};
 
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{AUTHORIZATION, CACHE_CONTROL, WWW_AUTHENTICATE},
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, WWW_AUTHENTICATE,
+            X_CONTENT_TYPE_OPTIONS,
+        },
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
-use serde::Serialize;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use uuid::Uuid;
-use webhook_core::inspection::{EventSummary, InspectionStore, recent_events};
+use webhook_core::{
+    capture::CapturedHeader,
+    inspection::{
+        EventSummary, InspectionError, InspectionStore, PayloadPreview, WebhookEndpoint, endpoints,
+        event_details, is_sensitive_header, original_body, preview_payload, provision_endpoint,
+        recent_events,
+    },
+};
 
 #[cfg(test)]
 mod tests;
 
 const INVALID_TOKEN: &str = "OPERATOR_API_TOKEN must contain 64 hexadecimal characters";
+const MAX_PROVISION_REQUEST_BYTES: usize = 4096;
 
 #[derive(Clone)]
 pub(crate) struct OperatorToken([u8; 64]);
@@ -61,18 +73,27 @@ impl OperatorToken {
     }
 }
 
-pub(crate) fn routes<S: InspectionStore + Clone + 'static>(
-    store: S,
-    token: Option<OperatorToken>,
-) -> Router {
-    let Some(token) = token else {
-        return Router::new();
-    };
-
+pub(crate) fn operator_routes<S: InspectionStore + Clone + 'static>(store: S) -> Router {
     Router::new()
         .route("/api/events", get(list_events::<S>))
-        .route_layer(middleware::from_fn_with_state(token, require_operator))
+        .route("/api/events/{id}", get(get_event::<S>))
+        .route("/api/events/{id}/payload", get(get_payload::<S>))
+        .route("/api/events/{id}/body", get(download_body::<S>))
+        .route(
+            "/api/endpoints",
+            get(list_endpoints::<S>).merge(
+                post(create_endpoint::<S>)
+                    .layer(DefaultBodyLimit::max(MAX_PROVISION_REQUEST_BYTES)),
+            ),
+        )
         .with_state(store)
+}
+
+pub(crate) fn protect(routes: Router, token: Option<OperatorToken>) -> Router {
+    match token {
+        Some(token) => routes.route_layer(middleware::from_fn_with_state(token, require_operator)),
+        None => Router::new(),
+    }
 }
 
 async fn require_operator(
@@ -115,7 +136,9 @@ impl From<EventSummary> for EventListItem {
             method: event.method,
             received_at: event.received_at,
             request_path: "/webhooks/[redacted]",
-            delivery_state: "capture_only",
+            delivery_state: event
+                .delivery_state
+                .map_or("capture_only", |state| state.as_str()),
         }
     }
 }
@@ -123,12 +146,168 @@ impl From<EventSummary> for EventListItem {
 async fn list_events<S: InspectionStore>(
     State(store): State<S>,
 ) -> Result<Json<EventList>, StatusCode> {
-    let events = recent_events(&store).await.map_err(|_| {
-        eprintln!("Could not read captured webhook events");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
+    let events = recent_events(&store).await.map_err(inspection_status)?;
     Ok(Json(EventList {
         events: events.into_iter().map(EventListItem::from).collect(),
     }))
+}
+
+#[derive(Serialize)]
+struct EventDetail {
+    #[serde(flatten)]
+    summary: EventListItem,
+    headers: Vec<HeaderItem>,
+}
+
+#[derive(Serialize)]
+struct HeaderItem {
+    name: String,
+    value: String,
+    encoding: &'static str,
+    redacted: bool,
+}
+
+impl From<CapturedHeader> for HeaderItem {
+    fn from(header: CapturedHeader) -> Self {
+        let redacted = is_sensitive_header(&header.name);
+        let (value, encoding) = if redacted {
+            ("[redacted]".to_owned(), "text")
+        } else {
+            match String::from_utf8(header.value) {
+                Ok(value) => (value, "text"),
+                Err(error) => (STANDARD.encode(error.as_bytes()), "base64"),
+            }
+        };
+        Self {
+            name: header.name,
+            value,
+            encoding,
+            redacted,
+        }
+    }
+}
+
+async fn get_event<S: InspectionStore>(
+    State(store): State<S>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<EventDetail>, StatusCode> {
+    let detail = event_details(&store, id).await.map_err(inspection_status)?;
+    Ok(Json(EventDetail {
+        summary: detail.summary.into(),
+        headers: detail.headers.into_iter().map(HeaderItem::from).collect(),
+    }))
+}
+
+#[derive(Serialize)]
+struct Payload {
+    kind: &'static str,
+    text: Option<String>,
+    size_bytes: usize,
+}
+
+async fn get_payload<S: InspectionStore>(
+    State(store): State<S>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Payload>, StatusCode> {
+    let preview = preview_payload(&store, id)
+        .await
+        .map_err(inspection_status)?;
+    let (kind, size_bytes, text) = match preview {
+        PayloadPreview::Text(text) => ("text", text.len(), Some(text)),
+        PayloadPreview::Binary(size) => ("binary", size, None),
+        PayloadPreview::Empty => ("empty", 0, None),
+    };
+    Ok(Json(Payload {
+        kind,
+        text,
+        size_bytes,
+    }))
+}
+
+async fn download_body<S: InspectionStore>(
+    State(store): State<S>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, StatusCode> {
+    let body = original_body(&store, id).await.map_err(inspection_status)?;
+    Ok((
+        [
+            (CONTENT_TYPE, "application/octet-stream"),
+            (
+                CONTENT_DISPOSITION,
+                "attachment; filename=\"webhook-body.bin\"",
+            ),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+#[derive(Serialize)]
+struct EndpointList {
+    endpoints: Vec<EndpointItem>,
+}
+
+#[derive(Serialize)]
+struct EndpointItem {
+    id: Uuid,
+    name: String,
+    ingest_key: String,
+}
+
+impl From<WebhookEndpoint> for EndpointItem {
+    fn from(endpoint: WebhookEndpoint) -> Self {
+        Self {
+            id: endpoint.id,
+            name: endpoint.name,
+            ingest_key: endpoint.ingest_key,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct EndpointPage {
+    after: Option<Uuid>,
+}
+
+async fn list_endpoints<S: InspectionStore>(
+    State(store): State<S>,
+    Query(page): Query<EndpointPage>,
+) -> Result<Json<EndpointList>, StatusCode> {
+    let endpoints = endpoints(&store, page.after)
+        .await
+        .map_err(inspection_status)?;
+    Ok(Json(EndpointList {
+        endpoints: endpoints.into_iter().map(EndpointItem::from).collect(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct EndpointRequest {
+    name: String,
+}
+
+async fn create_endpoint<S: InspectionStore>(
+    State(store): State<S>,
+    body: Result<Json<EndpointRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<EndpointItem>), StatusCode> {
+    let Json(request) = body.map_err(|error| match error.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        status => status,
+    })?;
+    let endpoint = provision_endpoint(&store, &request.name)
+        .await
+        .map_err(inspection_status)?;
+    Ok((StatusCode::CREATED, Json(endpoint.into())))
+}
+
+fn inspection_status(error: InspectionError) -> StatusCode {
+    match error {
+        InspectionError::NotFound => StatusCode::NOT_FOUND,
+        InspectionError::InvalidEndpointName => StatusCode::BAD_REQUEST,
+        InspectionError::Storage => {
+            eprintln!("Webhook inspection storage operation failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
 }

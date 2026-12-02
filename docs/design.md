@@ -95,11 +95,12 @@ erDiagram
         text state
         timestamptz queued_at
         timestamptz started_at
-        timestamptz lease_until
+        uuid lease_owner
+        timestamptz lease_expires_at
         timestamptz finished_at
         int response_status
         text error_kind
-        text replay_key
+        uuid replay_key
     }
 ```
 
@@ -183,7 +184,7 @@ stateDiagram-v2
 
 The worker claims queued rows atomically and sends outside the database transaction. It uses a bounded HTTP deadline shorter than the lease and records the outcome only while the attempt still belongs to that claim. A received non-2xx status or a failure known to occur before sending is `Failed`. If the worker has no definitive response and the request may have reached the destination, record `Unknown`. This includes a dropped connection after sending, an ambiguous timeout, and an expired worker lease. Manual replay creates a separate queued attempt from any prior state and may repeat downstream side effects. The first release uses manual replay for recovery.
 
-Send the captured method and unchanged body bytes. The configured destination URL supplies the outbound path and query. Strip hop-by-hop fields and any fields named by `Connection` before building the outbound request. Preserve eligible `Content-Type` and `Content-Encoding` fields so the destination can interpret the stored representation. Recalculate transport headers, omit inbound host overrides and captured credentials by default, and keep redirects disabled.
+Send the captured method and unchanged body bytes. The configured destination URL supplies the outbound path and query. Strip hop-by-hop fields and any fields named by `Connection` before building the outbound request. Preserve eligible `Content-Type` and `Content-Encoding` fields so the destination can interpret the stored representation. Preserve an eligible `Idempotency-Key` so the destination can deduplicate a replay. Recalculate transport headers, omit inbound host overrides and captured credentials by default, and keep redirects disabled.
 
 ## Event inspector
 
@@ -207,4 +208,9 @@ Seed an inspectable synthetic event with a failed attempt. Replay it through the
 - An unauthenticated client cannot read events, download bodies, replay events, or change destinations on a self-hosted instance. The ingest key is redacted from inspector responses and routine logs.
 - A demo visitor can open the seeded failed event, replay it, and see the original failure and the new success. A second visitor's session starts with the original fixture history.
 
-Open decisions include the self-hosted authentication mechanism, payload and response limits, and retention defaults.
+## First-release decisions
+
+- Self-hosted operator access uses an expiring browser session and a separate server-side API token. The demo uses its own session namespace and runs without a backend connection.
+- The default capture body ceiling is 2 MiB. Operators can lower it through configuration. The recent event list returns 50 rows, and endpoint and attempt history APIs provide pages of up to 100. The forwarder records response status without retaining the response body.
+- Each delivery has an eight-second deadline and a 30-second claim lease. The destination policy validates and pins effective addresses, blocks infrastructure-sensitive destinations, and allows a private receiver only through an explicit operator-managed host and port entry.
+- Captured requests and attempt history are retained until an operator removes them from PostgreSQL. There is no automatic purge of operator data.
