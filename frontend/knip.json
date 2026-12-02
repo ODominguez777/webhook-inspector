@@ -1,0 +1,3 @@
+{
+  "project": ["src/**/*.{ts,tsx}", "tests/**/*.{ts,mjs}", "*.{ts,mts,mjs}"]
+}
