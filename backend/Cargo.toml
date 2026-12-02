@@ -8,7 +8,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-sqlx = { version = "0.9", default-features = false, features = ["json", "postgres", "runtime-tokio", "time", "uuid"] }
+sqlx = { version = "0.9", default-features = false, features = ["json", "migrate", "postgres", "runtime-tokio", "time", "uuid"] }
 time = "0.3"
 uuid = "1"
 
@@ -33,12 +33,13 @@ workspace = true
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 dotenvy = "0.15"
 serde = { version = "1", features = ["derive"] }
 sqlx.workspace = true
 subtle = "2.6"
 time = { workspace = true, features = ["serde-well-known"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { workspace = true, features = ["serde"] }
 webhook-core = { path = "crates/webhook-core" }
 webhook-infra = { path = "crates/webhook-infra" }
