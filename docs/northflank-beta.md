@@ -9,3 +9,5 @@ Use a private PostgreSQL 17 addon with TLS, one Axum service, and one Next.js se
 - **Notifications.** An installation using Northflank Sandbox needs a separate host for private ntfy once both app services are in use. Enable the phone notifications UI and supply Axum with the private ntfy origin and publisher token after setting up per-topic access. See [phone pairing](oracle-beta.md#pair-each-phone).
 
 Verify the external frontend health check, the private backend health check and signed capture, the Supabase login with MFA, and invitation acceptance before sharing beta links. Keep the database and operator API credentials in runtime secrets.
+
+For a real GitHub delivery check, configure the repository webhook to send `application/json` with SSL verification enabled and select **Pull requests**. Confirm that GitHub reports HTTP `202` for the initial `ping`. Then open a draft pull request and verify that the `pull_request` delivery also reports `202` and appears in the endpoint's environment.
