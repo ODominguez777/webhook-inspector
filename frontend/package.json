@@ -35,7 +35,7 @@
     "@types/react-dom": "^19",
     "eslint": "^9",
     "eslint-config-next": "16.4.6",
-    "jsdom": "^28",
+    "jsdom": "^31",
     "knip": "6.50.0",
     "prettier": "^3.6.2",
     "typescript": "5.9.3",
