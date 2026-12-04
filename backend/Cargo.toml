@@ -8,7 +8,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-sqlx = { version = "0.9", default-features = false, features = ["json", "migrate", "postgres", "runtime-tokio", "time", "uuid"] }
+sqlx = { version = "0.9", default-features = false, features = ["json", "migrate", "postgres", "runtime-tokio", "time", "tls-native-tls", "uuid"] }
 time = "0.3"
 uuid = "1"
 
