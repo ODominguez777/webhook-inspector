@@ -17,6 +17,7 @@ mod members;
 pub(crate) fn routes(store: PostgresWebhookStore) -> Router {
     Router::new()
         .route("/api/installation", get(status))
+        .route("/api/installation/organizations", get(owner_organizations))
         .route(
             "/api/installation/reissue-initial-invitation",
             post(reissue),
@@ -41,6 +42,43 @@ struct OrganizationSummary {
     id: Uuid,
     name: String,
     can_manage_projects: bool,
+}
+
+#[derive(Serialize)]
+struct OwnerOrganizationSummary {
+    id: Uuid,
+    name: String,
+    has_administrator: bool,
+    invitation_pending: bool,
+    reissue_email: Option<String>,
+}
+
+async fn owner_organizations(
+    State(store): State<PostgresWebhookStore>,
+    Extension(identity): Extension<VerifiedIdentity>,
+) -> Result<Json<Vec<OwnerOrganizationSummary>>, StatusCode> {
+    if !identity.verified_totp
+        || !store
+            .is_installation_owner(&identity.issuer, identity.subject)
+            .await
+            .map_err(error_status)?
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let organizations = store
+        .list_owner_organizations(&identity.issuer, identity.subject)
+        .await
+        .map_err(error_status)?
+        .into_iter()
+        .map(|organization| OwnerOrganizationSummary {
+            id: organization.id,
+            name: organization.name,
+            has_administrator: organization.has_administrator,
+            invitation_pending: organization.invitation_pending,
+            reissue_email: organization.reissue_email,
+        })
+        .collect();
+    Ok(Json(organizations))
 }
 
 async fn status(

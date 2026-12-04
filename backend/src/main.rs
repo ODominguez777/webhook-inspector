@@ -2,6 +2,7 @@ mod capture;
 mod delivery;
 mod inspection;
 mod installation;
+mod notifications;
 mod organization;
 mod supabase;
 
@@ -72,6 +73,7 @@ async fn run() -> StartupResult<()> {
     }
 
     let operator_token = inspection::OperatorToken::from_env()?;
+    let github_signing_key = capture::GithubSigningKey::from_env()?;
     let body_limit = match env::var("MAX_CAPTURE_BODY_BYTES") {
         Ok(value) => value
             .parse::<usize>()
@@ -93,12 +95,21 @@ async fn run() -> StartupResult<()> {
         return Err("Supabase operator access requires OPERATOR_API_TOKEN".into());
     }
     let store = PostgresWebhookStore::new(pool);
+    let notifications =
+        notifications::Notifications::from_env(store.clone(), address, supabase.is_some())?;
     let sender = Arc::new(HttpDelivery::from_allowlist(&allowed_destinations)?);
     let delivery = DeliveryService::new(Arc::new(store.clone()), sender);
     let operator_routes = inspection::operator_routes(store.clone())
         .merge(delivery::routes(delivery.clone()))
         .merge(organization::routes(store.clone()))
         .layer(DefaultBodyLimit::max(16 * 1024));
+    let (operator_routes, capture_store) = match &notifications {
+        Some(notifications) => (
+            operator_routes.merge(notifications.routes()),
+            store.with_notifications(),
+        ),
+        None => (operator_routes, store),
+    };
     let operator_routes = match supabase {
         Some(auth) => auth.protect(operator_routes),
         None => operator_routes.route_layer(axum::middleware::from_fn(
@@ -106,10 +117,16 @@ async fn run() -> StartupResult<()> {
         )),
     };
     let app = app
-        .merge(capture::routes(store, body_limit))
+        .merge(capture::routes(
+            capture_store,
+            body_limit,
+            github_signing_key,
+        ))
         .merge(inspection::protect(operator_routes, operator_token));
 
     let (shutdown, receiver) = watch::channel(false);
+    let notification_worker =
+        notifications.map(|notifications| tokio::spawn(notifications.run(receiver.clone())));
     let worker = tokio::spawn(delivery::run_worker(delivery, receiver));
     println!("Listening on http://{local_address}");
     let server = axum::serve(listener, app)
@@ -119,6 +136,9 @@ async fn run() -> StartupResult<()> {
         })
         .await;
     worker.await?;
+    if let Some(worker) = notification_worker {
+        worker.await?;
+    }
     server?;
     Ok(())
 }

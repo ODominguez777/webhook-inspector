@@ -78,6 +78,7 @@ export function Detail({
     onExpired,
     onReplay,
     onSettings,
+    onPhoneNotifications,
 }: {
     id: string;
     summary?: EventSummary;
@@ -87,6 +88,7 @@ export function Detail({
     onExpired: () => void;
     onReplay: () => void;
     onSettings: (id: string) => void;
+    onPhoneNotifications?: () => void;
 }) {
     const base = `/api/events/${id}`;
     const detail = useResource<CapturedEvent>(base, { onExpired });
@@ -406,6 +408,7 @@ export function Detail({
                                 payload={payload.data}
                                 id={id}
                                 onExpired={onExpired}
+                                onPhoneNotifications={onPhoneNotifications}
                             />
                         ) : (
                             !payload.error && (

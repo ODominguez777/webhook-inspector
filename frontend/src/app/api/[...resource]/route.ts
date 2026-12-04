@@ -4,6 +4,7 @@ import { problem } from "@/lib/server/http";
 import { emailCreatedInvitation } from "@/lib/server/invitation-email";
 import {
     operatorAccessToken,
+    supabaseNtfyEnabled,
     supabaseOperatorMode,
 } from "@/lib/server/github-auth";
 import {
@@ -24,8 +25,23 @@ async function handle(
 ) {
     const route = inspectionRoute((await params).resource, request.method);
     if (!route) return problem(404, "This action could not be found.");
+    const notificationResource = [
+        "notifications",
+        "notification-rules",
+        "create-notification-rule",
+        "update-notification-rule",
+    ].includes(route.resource);
+    if (notificationResource && !supabaseNtfyEnabled())
+        return problem(404, "Phone notifications are unavailable.");
     const mode = appMode();
-    if (request.method !== "GET" && !isSameOrigin(request))
+    const site = request.headers.get("sec-fetch-site");
+    if (
+        (request.method !== "GET" && !isSameOrigin(request)) ||
+        (route.resource === "notification-rules" &&
+            (site === "cross-site" ||
+                site === "same-site" ||
+                (request.headers.has("origin") && !isSameOrigin(request))))
+    )
         return problem(403, "This request must come from the inspector.");
     const individual = supabaseOperatorMode();
     if (

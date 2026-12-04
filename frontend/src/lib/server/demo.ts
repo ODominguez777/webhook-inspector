@@ -252,6 +252,11 @@ export function inspectDemo(
                       next_before: null,
                   })
                 : problem(404, "This event could not be found.");
+        case "notifications":
+        case "notification-rules":
+        case "create-notification-rule":
+        case "update-notification-rule":
+            return problem(404, "Phone notifications are unavailable.");
         case "destination":
             return method === "GET"
                 ? json({

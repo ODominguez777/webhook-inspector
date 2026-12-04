@@ -8,6 +8,7 @@ import {
     githubPasswordAccount,
     inspectorSessionAccess,
     operatorAccessToken,
+    supabaseNtfyEnabled,
     supabaseOperatorMode,
 } from "@/lib/server/github-auth";
 import { invitationEmailSettings } from "@/lib/server/invitation-email";
@@ -59,6 +60,7 @@ export default async function InspectorPage({
             invitationEmailEnabled={
                 individual && Boolean(invitationEmailSettings())
             }
+            notificationsEnabled={supabaseNtfyEnabled()}
             webhookBase={
                 mode === "operator"
                     ? (process.env.PUBLIC_WEBHOOK_BASE_URL ?? "")

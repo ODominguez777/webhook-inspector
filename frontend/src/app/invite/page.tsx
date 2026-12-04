@@ -35,7 +35,7 @@ export default async function InvitePage({
                 <h1 id="invite-title">Organization invitation</h1>
                 <p>
                     {signedIn
-                        ? "Accept with the GitHub account this invitation was sent to. If needed, the inspector will ask for your authenticator next."
+                        ? "Accept if you’re signed in with the invited GitHub account, or choose another account. If needed, the inspector will ask for your authenticator next."
                         : "Sign in with the GitHub account this invitation was sent to. Then accept the invitation and verify your access with an authenticator."}
                 </p>
                 <InvitationForm

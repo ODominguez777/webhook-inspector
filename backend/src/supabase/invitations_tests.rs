@@ -3,6 +3,7 @@ use axum::{
     Json,
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request},
+    routing::post,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -96,6 +97,279 @@ async fn register(app: &Router, session: &str, epoch: &Value) -> StatusCode {
     )
     .await
     .status()
+}
+
+async fn verify_personal_notifications(
+    app: &Router,
+    pool: &PgPool,
+    messages: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    [admin, admin_without_totp, other]: [&str; 3],
+    environment: &Value,
+) {
+    let path = "/api/notifications";
+    let change = |session, body| send(app, Method::POST, path, session, body);
+    assert_eq!(
+        send(app, Method::GET, path, admin_without_totp, Value::Null)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let created = change(admin, json!({"action":"create"})).await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let settings: Value =
+        serde_json::from_slice(&to_bytes(created.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(settings["paired"], false);
+    assert_eq!(settings["requires_account"], true);
+    assert_eq!(settings["server"], "https://ntfy.example.test");
+    assert!(settings.get("token").is_none());
+    let separate = send(app, Method::GET, path, other, Value::Null).await;
+    assert_eq!(separate.status(), StatusCode::OK);
+    let other_settings: Value =
+        serde_json::from_slice(&to_bytes(separate.into_body(), 4096).await.unwrap()).unwrap();
+    assert!(other_settings["topic"].is_null());
+    assert_eq!(
+        change(admin, json!({"action":"send_code"})).await.status(),
+        StatusCode::OK
+    );
+    let message = tokio::time::timeout(Duration::from_secs(5), messages.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(message["topic"], settings["topic"]);
+    let code = message["message"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Pairing code: ")
+        .unwrap();
+    let confirm = json!({"action":"confirm","code":code});
+    assert_eq!(
+        change(other, confirm.clone()).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        change(admin, confirm.clone()).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        change(admin, confirm).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        change(
+            admin,
+            json!({"action":"save","events":["gitlab_mr_opened"]})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let endpoint = send(
+        app,
+        Method::POST,
+        "/api/endpoints",
+        admin,
+        json!({"name":"Notification test", "environment_id":environment}),
+    )
+    .await;
+    assert_eq!(endpoint.status(), StatusCode::CREATED);
+    let endpoint: Value =
+        serde_json::from_slice(&to_bytes(endpoint.into_body(), 4096).await.unwrap()).unwrap();
+    let key = endpoint["ingest_key"].as_str().unwrap();
+    let outside: String = sqlx::query_scalar(
+        "INSERT INTO webhook_endpoints (name, ingest_key) VALUES ('Outside notification scope', 'notification-outside') RETURNING ingest_key",
+    ).fetch_one(pool).await.unwrap();
+    for (key, action) in [(&*outside, "open"), (key, "merge"), (key, "open")] {
+        let captured = app.clone().oneshot(Request::builder()
+            .method(Method::POST)
+            .uri(format!("/webhooks/{key}"))
+            .header("x-gitlab-event", "Merge Request Hook")
+            .body(Body::from(json!({"object_kind":"merge_request", "object_attributes":{"action":action,"title":"Private test title"}}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(captured.status(), StatusCode::ACCEPTED);
+    }
+    let delivered = tokio::time::timeout(Duration::from_secs(5), messages.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered["topic"], settings["topic"]);
+    assert_eq!(delivered["title"], "GitLab - Merge request opened");
+    assert!(!delivered.to_string().contains("Private test title"));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_ntfy_jobs")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let sample_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM webhook_events WHERE endpoint_id = $1 ORDER BY received_at DESC LIMIT 1",
+    )
+    .bind(endpoint["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    verify_notification_rules(
+        app,
+        pool,
+        messages,
+        [admin, other],
+        environment,
+        key,
+        sample_id,
+    )
+    .await;
+    assert_eq!(
+        change(admin, json!({"action":"disconnect"})).await.status(),
+        StatusCode::OK
+    );
+}
+
+async fn post_rule_fixture(app: &Router, key: &str, gitlab: bool, body: Value) {
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/webhooks/{key}"));
+    if gitlab {
+        request = request.header("x-gitlab-event", "Merge Request Hook");
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+async fn verify_notification_rules(
+    app: &Router,
+    pool: &PgPool,
+    messages: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    [admin, other]: [&str; 2],
+    environment: &Value,
+    gitlab_key: &str,
+    gitlab_sample: Uuid,
+) {
+    let gitlab_body = json!({"object_kind":"merge_request","object_attributes":{"action":"open","title":"Private fixture title"}});
+    let gitlab_path = format!("/api/events/{gitlab_sample}/notification-rules");
+    let gitlab_rule = json!({"path":["object_attributes","action"],"expected":"open","message":"GitLab rule matched"});
+    assert_eq!(
+        send(app, Method::POST, &gitlab_path, other, gitlab_rule.clone())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(app, Method::POST, &gitlab_path, admin, gitlab_rule)
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        send(
+            app,
+            Method::POST,
+            &gitlab_path,
+            admin,
+            json!({"path":["missing"],"expected":false,"message":"Never applies"})
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let stripe = send(
+        app,
+        Method::POST,
+        "/api/endpoints",
+        admin,
+        json!({"name":"Stripe rule test","environment_id":environment}),
+    )
+    .await;
+    assert_eq!(stripe.status(), StatusCode::CREATED);
+    let stripe: Value =
+        serde_json::from_slice(&to_bytes(stripe.into_body(), 4096).await.unwrap()).unwrap();
+    let stripe_key = stripe["ingest_key"].as_str().unwrap();
+    let stripe_body = json!({"type":"payment_intent.payment_failed","data":{"object":{"client_secret":"private_test_secret"}}});
+    post_rule_fixture(app, stripe_key, false, stripe_body.clone()).await;
+    let sample: Uuid = sqlx::query_scalar(
+        "SELECT id FROM webhook_events WHERE endpoint_id = $1 ORDER BY received_at DESC LIMIT 1",
+    )
+    .bind(stripe["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let stripe_path = format!("/api/events/{sample}/notification-rules");
+    let stripe_rule = json!({"path":["type"], "expected":"payment_intent.payment_failed", "message":"Stripe rule matched"});
+    let created = send(app, Method::POST, &stripe_path, admin, stripe_rule.clone()).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value =
+        serde_json::from_slice(&to_bytes(created.into_body(), 4096).await.unwrap()).unwrap();
+    let repeated = send(app, Method::POST, &stripe_path, admin, stripe_rule).await;
+    assert_eq!(repeated.status(), StatusCode::CREATED);
+    let repeated: Value =
+        serde_json::from_slice(&to_bytes(repeated.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(created["id"], repeated["id"]);
+    let list = send(
+        app,
+        Method::GET,
+        "/api/notifications/rules",
+        admin,
+        Value::Null,
+    )
+    .await;
+    let list: Value =
+        serde_json::from_slice(&to_bytes(list.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+
+    post_rule_fixture(app, gitlab_key, true, gitlab_body).await;
+    post_rule_fixture(
+        app,
+        stripe_key,
+        false,
+        json!({"type":"payment_intent.succeeded"}),
+    )
+    .await;
+    post_rule_fixture(app, gitlab_key, false, stripe_body.clone()).await;
+    post_rule_fixture(app, stripe_key, false, stripe_body.clone()).await;
+    for expected in ["GitLab rule matched", "Stripe rule matched"] {
+        let message = tokio::time::timeout(Duration::from_secs(5), messages.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(message["message"], expected);
+        assert!(!message.to_string().contains("private_test_secret"));
+    }
+    let setting_path = format!(
+        "/api/notifications/rules/{}",
+        created["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        send(
+            app,
+            Method::PUT,
+            &setting_path,
+            other,
+            json!({"enabled":false})
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            app,
+            Method::PUT,
+            &setting_path,
+            admin,
+            json!({"enabled":false})
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    post_rule_fixture(app, stripe_key, false, stripe_body).await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_ntfy_jobs")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
 }
 
 async fn verify_live_member_edit(
@@ -416,24 +690,45 @@ async fn invited_first_administrator_creates_a_project_only_after_totp() {
         )
     })
     .collect();
-    let provider = Router::new().route(
-        "/auth/v1/user",
-        get(move |headers: HeaderMap| {
-            let users = users.clone();
-            async move {
-                let bearer = headers
+    let (notifications_sent, mut notifications_received) = tokio::sync::mpsc::unbounded_channel();
+    let publisher_token = format!("tk_{}", "a".repeat(29));
+    let fixture_authorization = format!("Bearer {publisher_token}");
+    let provider = Router::new()
+        .route(
+            "/",
+            post(move |headers: HeaderMap, Json(message): Json<Value>| {
+                let sender = notifications_sent.clone();
+                let authorized = headers
                     .get("authorization")
-                    .and_then(|value| value.to_str().ok());
-                match users
-                    .into_iter()
-                    .find(|(token, _)| Some(token.as_str()) == bearer)
-                {
-                    Some((_, user)) => Json(user).into_response(),
-                    None => StatusCode::UNAUTHORIZED.into_response(),
+                    .and_then(|value| value.to_str().ok())
+                    == Some(fixture_authorization.as_str());
+                async move {
+                    if !authorized {
+                        return StatusCode::FORBIDDEN;
+                    }
+                    sender.send(message).unwrap();
+                    StatusCode::OK
                 }
-            }
-        }),
-    );
+            }),
+        )
+        .route(
+            "/auth/v1/user",
+            get(move |headers: HeaderMap| {
+                let users = users.clone();
+                async move {
+                    let bearer = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok());
+                    match users
+                        .into_iter()
+                        .find(|(token, _)| Some(token.as_str()) == bearer)
+                    {
+                        Some((_, user)) => Json(user).into_response(),
+                        None => StatusCode::UNAUTHORIZED.into_response(),
+                    }
+                }
+            }),
+        );
     let server = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
     let (issued, bootstrap) = sqlx::query_as::<_, (String, String)>(
         "SELECT status, invitation_token FROM webhook_issue_owner_bootstrap($1, $2)",
@@ -456,11 +751,26 @@ async fn invited_first_administrator_creates_a_project_only_after_totp() {
         std::sync::Arc::new(store.clone()),
         std::sync::Arc::new(webhook_infra::delivery::HttpDelivery::from_allowlist("").unwrap()),
     );
-    let app = auth.protect(
-        crate::organization::routes(store.clone())
-            .merge(crate::inspection::operator_routes(store))
-            .merge(crate::delivery::routes(delivery)),
+    let notifications = crate::notifications::Notifications::new(
+        store.clone(),
+        webhook_infra::ntfy::NtfyClient::private(
+            "https://ntfy.example.test",
+            Some(issuer.strip_suffix("/auth/v1").unwrap()),
+            &publisher_token,
+        )
+        .unwrap(),
     );
+    let (notify_stop, notify_receiver) = tokio::sync::watch::channel(false);
+    let notify_worker = tokio::spawn(notifications.clone().run(notify_receiver));
+    let capture_store = store.clone().with_notifications();
+    let app = auth
+        .protect(
+            crate::organization::routes(store.clone())
+                .merge(crate::inspection::operator_routes(store))
+                .merge(crate::delivery::routes(delivery))
+                .merge(notifications.routes()),
+        )
+        .merge(crate::capture::routes(capture_store, 4096, None));
 
     let accept = "/api/invitations/accept";
     assert_eq!(
@@ -566,7 +876,59 @@ async fn invited_first_administrator_creates_a_project_only_after_totp() {
     assert_eq!(created.status(), StatusCode::CREATED);
     let invitation: Value =
         serde_json::from_slice(&to_bytes(created.into_body(), 4096).await.unwrap()).unwrap();
-    let token = json!({"token":invitation["invitation_token"]});
+    let owner_organizations = "/api/installation/organizations";
+    for session in [&owner_token, &candidate_totp_token] {
+        assert_eq!(
+            send(&app, Method::GET, owner_organizations, session, Value::Null)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let owned = send(
+        &app,
+        Method::GET,
+        owner_organizations,
+        &owner_totp_token,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(owned.status(), StatusCode::OK);
+    let owned: Value =
+        serde_json::from_slice(&to_bytes(owned.into_body(), 4096).await.unwrap()).unwrap();
+    assert!(owned.as_array().unwrap().contains(&json!({
+        "id": invitation["organization_id"],
+        "name": "Fixture organization",
+        "has_administrator": false,
+        "invitation_pending": true,
+        "reissue_email": "admin@example.test"
+    })));
+    let reissued = send(
+        &app,
+        Method::POST,
+        "/api/installation/reissue-initial-invitation",
+        &owner_totp_token,
+        json!({"name": "Fixture organization", "email": "admin@example.test"}),
+    )
+    .await;
+    assert_eq!(reissued.status(), StatusCode::CREATED);
+    let reissued: Value =
+        serde_json::from_slice(&to_bytes(reissued.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(reissued["organization_id"], invitation["organization_id"]);
+    assert_ne!(reissued["invitation_token"], invitation["invitation_token"]);
+    assert_eq!(
+        send(
+            &app,
+            Method::POST,
+            accept,
+            &candidate_token,
+            json!({"token": invitation["invitation_token"]})
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let token = json!({"token":reissued["invitation_token"]});
     assert_eq!(
         send(
             &app,
@@ -612,6 +974,24 @@ async fn invited_first_administrator_creates_a_project_only_after_totp() {
     let mut statuses = [first.status(), second.status()];
     statuses.sort_unstable();
     assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::CONFLICT]);
+    let owned = send(
+        &app,
+        Method::GET,
+        owner_organizations,
+        &owner_totp_token,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(owned.status(), StatusCode::OK);
+    let owned: Value =
+        serde_json::from_slice(&to_bytes(owned.into_body(), 4096).await.unwrap()).unwrap();
+    assert!(owned.as_array().unwrap().contains(&json!({
+        "id": invitation["organization_id"],
+        "name": "Fixture organization",
+        "has_administrator": true,
+        "invitation_pending": false,
+        "reissue_email": null
+    })));
     assert_eq!(
         send(
             &app,
@@ -950,6 +1330,14 @@ async fn invited_first_administrator_creates_a_project_only_after_totp() {
     .execute(&pool)
     .await
     .unwrap();
+    verify_personal_notifications(
+        &app,
+        &pool,
+        &mut notifications_received,
+        [&candidate_totp_token, &candidate_token, &unrelated_token],
+        &environment["id"],
+    )
+    .await;
     sqlx::query("DELETE FROM webhook_organization_memberships WHERE subject = $1")
         .bind(candidate.id)
         .execute(&pool)
@@ -1124,6 +1512,8 @@ async fn invited_first_administrator_creates_a_project_only_after_totp() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    let _ = notify_stop.send(true);
+    notify_worker.await.unwrap();
     server.abort();
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))

@@ -13,6 +13,12 @@ export function supabaseOperatorMode() {
     return appMode() === "operator" && process.env.OPERATOR_AUTH === "supabase";
 }
 
+export function supabaseNtfyEnabled() {
+    return (
+        supabaseOperatorMode() && process.env.SUPABASE_NTFY_ENABLED === "true"
+    );
+}
+
 export function githubEmailPasswordEnabled() {
     return (
         supabaseOperatorMode() &&
@@ -243,12 +249,16 @@ export async function githubPasswordAccount(
 
 export async function startGithubSignIn(
     client: NonNullable<Awaited<ReturnType<typeof githubAuthClient>>>,
+    { chooseAccount = false }: { chooseAccount?: boolean } = {},
 ) {
     const origin = process.env.APP_ORIGIN ?? (await headers()).get("origin");
     if (!origin) return { error: "The sign-in origin is unavailable." };
     const { data, error } = await client.auth.signInWithOAuth({
         provider: "github",
-        options: { redirectTo: new URL("/auth/callback", origin).href },
+        options: {
+            redirectTo: new URL("/auth/callback", origin).href,
+            ...(chooseAccount && { queryParams: { prompt: "select_account" } }),
+        },
     });
     return error || !data.url
         ? { error: "GitHub sign-in could not start." }

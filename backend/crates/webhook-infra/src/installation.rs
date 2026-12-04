@@ -1,8 +1,9 @@
 use uuid::Uuid;
 use webhook_core::installation::{
     InstallationError, InstallationStore, MemberAccess, MemberAdministrator,
-    OrganizationInvitation, RevokeAccess, normalize_invitation, normalize_member_invitation,
-    normalize_recovery_invitation, normalize_redemption, validate_member_permissions,
+    OrganizationInvitation, OwnerOrganization, RevokeAccess, normalize_invitation,
+    normalize_member_invitation, normalize_recovery_invitation, normalize_redemption,
+    validate_member_permissions,
 };
 
 use crate::postgres::PostgresWebhookStore;
@@ -22,6 +23,36 @@ impl InstallationStore for PostgresWebhookStore {
         .fetch_one(&self.pool)
         .await
         .map_err(|_| InstallationError::Storage)
+    }
+
+    async fn list_owner_organizations(
+        &self,
+        issuer: &str,
+        subject: Uuid,
+    ) -> Result<Vec<OwnerOrganization>, InstallationError> {
+        let rows = sqlx::query_as::<_, (Uuid, String, bool, bool, Option<String>)>(
+            "SELECT id, name, has_administrator, invitation_pending, reissue_email
+             FROM webhook_owner_organization_overview($1, $2)",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| InstallationError::Storage)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, name, has_administrator, invitation_pending, reissue_email)| {
+                    OwnerOrganization {
+                        id,
+                        name,
+                        has_administrator,
+                        invitation_pending,
+                        reissue_email,
+                    }
+                },
+            )
+            .collect())
     }
 
     async fn create_organization_invitation(
