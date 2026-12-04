@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{capture::CapturedHeader, delivery::DeliveryState};
 
-const RECENT_EVENT_LIMIT: i64 = 50;
+const EVENT_PAGE_LIMIT: usize = 50;
 const ENDPOINT_PAGE_LIMIT: i64 = 100;
 const MAX_NAME_CHARS: usize = 100;
 
@@ -16,6 +16,27 @@ pub struct EventSummary {
     pub method: String,
     pub received_at: OffsetDateTime,
     pub delivery_state: Option<DeliveryState>,
+}
+
+#[derive(Clone, Copy)]
+pub struct EventCursor {
+    pub received_at: OffsetDateTime,
+    pub id: Uuid,
+}
+
+pub struct EventHistoryFilter {
+    pub organization_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub environment_id: Option<Uuid>,
+    pub endpoint_id: Option<Uuid>,
+    pub received_from: Option<OffsetDateTime>,
+    pub received_before: Option<OffsetDateTime>,
+    pub before: Option<EventCursor>,
+}
+
+pub struct EventHistoryPage {
+    pub events: Vec<EventSummary>,
+    pub next_before: Option<EventCursor>,
 }
 
 pub struct EventDetails {
@@ -46,6 +67,7 @@ pub struct InspectionStoreError;
 pub enum InspectionError {
     NotFound,
     InvalidEndpointName,
+    InvalidEventRange,
     Storage,
 }
 
@@ -56,9 +78,9 @@ impl From<InspectionStoreError> for InspectionError {
 }
 
 pub trait InspectionStore: Send + Sync {
-    fn list_recent(
+    fn list_events(
         &self,
-        environment_id: Option<Uuid>,
+        filter: EventHistoryFilter,
         limit: i64,
     ) -> impl Future<Output = Result<Vec<EventSummary>, InspectionStoreError>> + Send;
 
@@ -89,15 +111,50 @@ pub trait InspectionStore: Send + Sync {
         name: &str,
         environment_id: Option<Uuid>,
     ) -> impl Future<Output = Result<Option<WebhookEndpoint>, InspectionStoreError>> + Send;
+
+    fn rotate_endpoint_key(
+        &self,
+        id: Uuid,
+        current_key: &str,
+    ) -> impl Future<Output = Result<Option<WebhookEndpoint>, InspectionStoreError>> + Send;
 }
 
-pub async fn recent_events(
+pub async fn event_history(
     store: &impl InspectionStore,
-    environment_id: Option<Uuid>,
-) -> Result<Vec<EventSummary>, InspectionError> {
-    Ok(store
-        .list_recent(environment_id, RECENT_EVENT_LIMIT)
-        .await?)
+    mut filter: EventHistoryFilter,
+) -> Result<EventHistoryPage, InspectionError> {
+    if let (Some(from), Some(before)) = (filter.received_from, filter.received_before)
+        && from >= before
+    {
+        return Err(InspectionError::InvalidEventRange);
+    }
+
+    filter.received_from = filter.received_from.map(event_time_bound).transpose()?;
+    filter.received_before = filter.received_before.map(event_time_bound).transpose()?;
+    let mut events = store
+        .list_events(filter, EVENT_PAGE_LIMIT as i64 + 1)
+        .await?;
+    let next_before = if events.len() > EVENT_PAGE_LIMIT {
+        events.truncate(EVENT_PAGE_LIMIT);
+        events.last().map(|event| EventCursor {
+            received_at: event.received_at,
+            id: event.id,
+        })
+    } else {
+        None
+    };
+
+    Ok(EventHistoryPage {
+        events,
+        next_before,
+    })
+}
+
+fn event_time_bound(value: OffsetDateTime) -> Result<OffsetDateTime, InspectionError> {
+    // Captured timestamps have microsecond precision. For both >= and <, round a finer bound upward.
+    let nanos = value.unix_timestamp_nanos();
+    OffsetDateTime::from_unix_timestamp_nanos(nanos + (-nanos).rem_euclid(1_000))
+        .map_err(|_| InspectionError::InvalidEventRange)
 }
 
 pub async fn event_details(

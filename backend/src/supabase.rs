@@ -1,7 +1,7 @@
 use std::{env, time::Duration};
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Request, State},
     http::StatusCode,
     middleware::{self, Next},
@@ -12,7 +12,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
-use webhook_infra::access::with_actor;
+use webhook_core::installation::InstallationStore;
+use webhook_infra::{access::with_actor, postgres::PostgresWebhookStore};
+
+mod sessions;
 
 #[derive(Clone)]
 pub(crate) struct SupabaseAuth {
@@ -20,12 +23,14 @@ pub(crate) struct SupabaseAuth {
     issuer: String,
     key: reqwest::header::HeaderValue,
     pool: PgPool,
+    email_password_enabled: bool,
 }
 
 #[derive(Deserialize)]
 struct Claims {
     iss: String,
     sub: Uuid,
+    session_id: Uuid,
     aud: String,
     role: String,
     aal: String,
@@ -42,6 +47,23 @@ struct Method {
 struct User {
     id: Uuid,
     app_metadata: AppMetadata,
+    email: Option<String>,
+    email_confirmed_at: Option<String>,
+    #[serde(default)]
+    identities: Vec<ProviderIdentity>,
+}
+
+#[derive(Deserialize)]
+struct ProviderIdentity {
+    provider: String,
+    identity_data: Option<IdentityData>,
+}
+
+#[derive(Deserialize)]
+struct IdentityData {
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: bool,
 }
 
 #[derive(Deserialize)]
@@ -49,10 +71,24 @@ struct AppMetadata {
     providers: Vec<String>,
 }
 
+#[derive(Clone)]
+pub(crate) struct VerifiedIdentity {
+    pub(crate) issuer: String,
+    pub(crate) subject: Uuid,
+    session_id: Uuid,
+    pub(crate) verified_totp: bool,
+    pub(crate) verified_email: Option<String>,
+}
+
 impl Claims {
-    fn accepts(&self, issuer: &str, user: &User) -> bool {
+    fn has_verified_totp(&self) -> bool {
+        self.aal == "aal2" && self.amr.iter().any(|method| method.method == "totp")
+    }
+
+    fn accepts(&self, issuer: &str, user: &User, email_password_enabled: bool) -> bool {
         self.iss == issuer
             && self.sub == user.id
+            && !self.session_id.is_nil()
             && self.aud == "authenticated"
             && self.role == "authenticated"
             && self.exp > time::OffsetDateTime::now_utc().unix_timestamp()
@@ -62,7 +98,30 @@ impl Claims {
                 .providers
                 .iter()
                 .any(|provider| provider == "github")
-            && self.amr.iter().any(|method| method.method == "oauth")
+            && (self.amr.iter().any(|method| method.method == "oauth")
+                || (email_password_enabled
+                    && self.amr.iter().any(|method| method.method == "password")
+                    && user.verified_github_email().is_some()))
+    }
+}
+
+impl User {
+    fn verified_github_email(&self) -> Option<&str> {
+        let email = self.email.as_deref()?;
+        self.email_confirmed_at.as_ref()?;
+        self.identities
+            .iter()
+            .any(|identity| {
+                identity.provider == "github"
+                    && identity.identity_data.as_ref().is_some_and(|data| {
+                        data.email_verified
+                            && data
+                                .email
+                                .as_ref()
+                                .is_some_and(|verified| verified.eq_ignore_ascii_case(email))
+                    })
+            })
+            .then_some(email)
     }
 }
 
@@ -101,16 +160,33 @@ impl SupabaseAuth {
             issuer: url.join("/auth/v1")?.to_string(),
             key: key.parse()?,
             pool,
+            email_password_enabled: env::var("SUPABASE_EMAIL_PASSWORD_ENABLED").as_deref()
+                == Ok("true"),
         }))
     }
 
     pub(crate) fn protect(self, router: Router) -> Router {
+        let installation =
+            crate::installation::routes(PostgresWebhookStore::new(self.pool.clone()));
+        let session_routes = sessions::mutations(self.pool.clone());
+        let epoch_route = sessions::epoch(self.pool.clone());
         router
             .route("/api/session", get(|| async { StatusCode::NO_CONTENT }))
-            .route_layer(middleware::from_fn_with_state(self, require_session))
+            .route_layer(middleware::from_fn_with_state(
+                self.pool.clone(),
+                require_membership,
+            ))
+            .merge(installation)
+            .route_layer(middleware::from_fn_with_state(
+                self.pool.clone(),
+                sessions::require_active,
+            ))
+            .merge(session_routes)
+            .route_layer(middleware::from_fn_with_state(self, require_identity))
+            .merge(epoch_route)
     }
 
-    async fn validate(&self, token: &str) -> Result<Claims, StatusCode> {
+    async fn validate(&self, token: &str) -> Result<VerifiedIdentity, StatusCode> {
         let invalid = StatusCode::UNAUTHORIZED;
         if token.len() > 8192 {
             return Err(invalid);
@@ -146,17 +222,24 @@ impl SupabaseAuth {
             .bytes()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let user = serde_json::from_slice(&body).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        claims
-            .accepts(&self.issuer, &user)
-            .then_some(claims)
-            .ok_or(invalid)
+        let user: User =
+            serde_json::from_slice(&body).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if !claims.accepts(&self.issuer, &user, self.email_password_enabled) {
+            return Err(invalid);
+        }
+        Ok(VerifiedIdentity {
+            verified_totp: claims.has_verified_totp(),
+            issuer: claims.iss,
+            subject: claims.sub,
+            session_id: claims.session_id,
+            verified_email: user.verified_github_email().map(str::to_owned),
+        })
     }
 }
 
-async fn require_session(
+async fn require_identity(
     State(auth): State<SupabaseAuth>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let mut values = request.headers().get_all("x-inspector-session").iter();
@@ -166,29 +249,80 @@ async fn require_session(
     if values.next().is_some() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let claims = match auth.validate(token).await {
-        Ok(claims) => claims,
+    let identity = match auth.validate(token).await {
+        Ok(identity) => identity,
         Err(status) => return status.into_response(),
     };
-    let access: Result<(bool, bool), _> = sqlx::query_as(
-        "SELECT COUNT(*) > 0, COALESCE(BOOL_OR(role <> 'administrator' OR $3 = 'aal2'), false)
+    request.extensions_mut().insert(identity);
+    next.run(request).await
+}
+
+async fn require_membership(
+    State(pool): State<PgPool>,
+    Extension(identity): Extension<VerifiedIdentity>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let membership = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT COALESCE(BOOL_OR(role = 'administrator'), false),
+                COALESCE(BOOL_OR(role <> 'administrator'), false)
          FROM webhook_organization_memberships WHERE issuer = $1 AND subject = $2",
     )
-    .bind(&claims.iss)
-    .bind(claims.sub)
-    .bind(&claims.aal)
-    .fetch_one(&auth.pool)
+    .bind(&identity.issuer)
+    .bind(identity.subject)
+    .fetch_one(&pool)
     .await;
-    match access {
-        Ok((_, true)) => with_actor(&claims.iss, claims.sub, &claims.aal, next.run(request)).await,
-        Ok((true, false)) if request.uri().path() == "/api/session" => (
-            StatusCode::FORBIDDEN,
-            [("x-inspector-access", "mfa-required")],
-        )
-            .into_response(),
-        Ok((_, false)) => StatusCode::FORBIDDEN.into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    let Ok((has_admin, has_non_admin)) = membership else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let session_probe = request.uri().path() == "/api/session";
+    let needs_owner_status = !has_admin && (session_probe || !has_non_admin);
+    let is_owner = if needs_owner_status {
+        match PostgresWebhookStore::new(pool)
+            .is_installation_owner(&identity.issuer, identity.subject)
+            .await
+        {
+            Ok(owner) => owner,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        false
+    };
+    if let Some(response) = denied_membership(
+        has_admin || is_owner,
+        has_non_admin,
+        identity.verified_totp,
+        session_probe,
+    ) {
+        return response;
     }
+    with_actor(
+        &identity.issuer,
+        identity.subject,
+        identity.verified_totp,
+        next.run(request),
+    )
+    .await
+}
+
+fn denied_membership(
+    has_admin: bool,
+    has_non_admin: bool,
+    verified_totp: bool,
+    session_probe: bool,
+) -> Option<Response> {
+    // Prompt during sign-in even if another organization grants non-administrative access.
+    if session_probe && has_admin && !verified_totp {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                [("x-inspector-access", "mfa-required")],
+            )
+                .into_response(),
+        );
+    }
+    (!(has_non_admin || (has_admin && verified_totp)))
+        .then(|| StatusCode::FORBIDDEN.into_response())
 }
 
 pub(crate) async fn reject_individual_session(request: Request, next: Next) -> Response {
@@ -199,10 +333,52 @@ pub(crate) async fn reject_individual_session(request: Request, next: Next) -> R
 }
 
 #[cfg(test)]
+#[path = "supabase/invitations_tests.rs"]
+mod invitations_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Json, http::HeaderMap};
     use serde_json::json;
+
+    #[test]
+    fn requires_totp_and_aal2_to_elevate_an_administrator() {
+        for (aal, method, verified) in [
+            ("aal1", "oauth", false),
+            ("aal1", "totp", false),
+            ("aal2", "otp", false),
+            ("aal2", "totp", true),
+        ] {
+            let claims: Claims = serde_json::from_value(json!({
+                "iss": "https://fixture.example/auth/v1",
+                "sub": Uuid::nil(),
+                "session_id": Uuid::new_v4(),
+                "aud": "authenticated",
+                "role": "authenticated",
+                "aal": aal,
+                "amr": [{"method": "oauth"}, {"method": method}],
+                "exp": i64::MAX,
+            }))
+            .unwrap();
+            assert_eq!(claims.has_verified_totp(), verified, "{aal} with {method}");
+        }
+    }
+
+    #[test]
+    fn mixed_membership_prompts_for_totp_without_removing_non_admin_access() {
+        let probe = denied_membership(true, true, false, true).unwrap();
+        assert_eq!(probe.status(), StatusCode::FORBIDDEN);
+        assert_eq!(probe.headers()["x-inspector-access"], "mfa-required");
+        assert!(denied_membership(true, true, false, false).is_none());
+        assert!(denied_membership(true, true, true, true).is_none());
+        assert!(denied_membership(false, true, false, true).is_none());
+        let admin_only = denied_membership(true, false, false, false).unwrap();
+        assert_eq!(admin_only.status(), StatusCode::FORBIDDEN);
+        let outsider = denied_membership(false, false, false, true).unwrap();
+        assert_eq!(outsider.status(), StatusCode::FORBIDDEN);
+        assert!(!outsider.headers().contains_key("x-inspector-access"));
+    }
 
     #[tokio::test]
     async fn accepts_only_access_tokens_verified_by_the_configured_provider() {
@@ -210,7 +386,8 @@ mod tests {
         let issuer = format!("http://{}/auth/v1", listener.local_addr().unwrap());
         let subject = Uuid::new_v4();
         let payload = json!({
-            "iss": issuer, "sub": subject, "aud": "authenticated", "role": "authenticated",
+            "iss": issuer, "sub": subject, "session_id": Uuid::new_v4(),
+            "aud": "authenticated", "role": "authenticated",
             "aal": "aal2", "amr": [{"method":"oauth"}],
             "exp": time::OffsetDateTime::now_utc().unix_timestamp() + 60,
         });
@@ -244,13 +421,76 @@ mod tests {
             issuer,
             key: reqwest::header::HeaderValue::from_static("sb_publishable_fixture"),
             pool: PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
+            email_password_enabled: false,
         };
-        assert_eq!(auth.validate(&token).await.unwrap().sub, subject);
+        assert_eq!(auth.validate(&token).await.unwrap().subject, subject);
         let fake_signature = format!("{token}changed");
         assert!(matches!(
             auth.validate(&fake_signature).await,
             Err(StatusCode::UNAUTHORIZED)
         ));
         server.abort();
+    }
+
+    #[test]
+    fn password_access_is_opt_in_and_requires_the_linked_github_primary_email() {
+        let issuer = "https://fixture.example/auth/v1";
+        let subject = Uuid::new_v4();
+        let claims: Claims = serde_json::from_value(json!({
+            "iss": issuer, "sub": subject, "session_id": Uuid::new_v4(),
+            "aud": "authenticated", "role": "authenticated",
+            "aal": "aal1", "amr": [{"method":"password"}], "exp": i64::MAX,
+        }))
+        .unwrap();
+        let user = |providers: &[&str], identity_email, confirmed, verified| {
+            serde_json::from_value::<User>(json!({
+                "id": subject,
+                "app_metadata": {"providers": providers},
+                "email": "primary@example.test",
+                "email_confirmed_at": confirmed,
+                "identities": [{
+                    "provider": "github",
+                    "identity_data": {"email": identity_email, "email_verified": verified},
+                }],
+            }))
+            .unwrap()
+        };
+        let linked = user(
+            &["github"],
+            "PRIMARY@example.test",
+            Some("2026-12-01T00:00:00Z"),
+            true,
+        );
+        assert!(!claims.accepts(issuer, &linked, false));
+        assert!(claims.accepts(issuer, &linked, true));
+        assert!(!claims.has_verified_totp());
+        for invalid in [
+            user(&["github"], "primary@example.test", None, true),
+            user(
+                &["github"],
+                "primary@example.test",
+                Some("2026-12-01T00:00:00Z"),
+                false,
+            ),
+            user(
+                &["github"],
+                "different@example.test",
+                Some("2026-12-01T00:00:00Z"),
+                true,
+            ),
+            user(
+                &["email"],
+                "primary@example.test",
+                Some("2026-12-01T00:00:00Z"),
+                true,
+            ),
+        ] {
+            assert!(!claims.accepts(issuer, &invalid, true));
+        }
+        let missing_session = Claims {
+            session_id: Uuid::nil(),
+            ..claims
+        };
+        assert!(!missing_session.accepts(issuer, &linked, true));
     }
 }

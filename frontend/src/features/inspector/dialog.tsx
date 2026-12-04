@@ -8,11 +8,13 @@ export function Dialog({
     children,
     onClose,
     wide = false,
+    closeDisabled = false,
 }: {
     title: string;
     children: ReactNode;
     onClose: () => void;
     wide?: boolean;
+    closeDisabled?: boolean;
 }) {
     const ref = useRef<HTMLDialogElement>(null);
     const label = useId();
@@ -30,7 +32,7 @@ export function Dialog({
             aria-labelledby={label}
             onCancel={(event) => {
                 event.preventDefault();
-                onClose();
+                if (!closeDisabled) onClose();
             }}
         >
             <div className="dialog-header">
@@ -40,6 +42,7 @@ export function Dialog({
                     className="icon-button"
                     aria-label="Close dialog"
                     onClick={onClose}
+                    disabled={closeDisabled}
                 >
                     <X size={20} aria-hidden="true" />
                 </button>

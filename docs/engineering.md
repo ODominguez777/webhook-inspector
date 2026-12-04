@@ -36,15 +36,88 @@ VALUES ('https://<project-ref>.supabase.co/auth/v1',
 
 An administrator completes TOTP before accessing that organization's data. Maintainers and developers need explicit rows in `webhook_environment_grants` for their own organization. Maintainers can operate on those environments. Developers can read events, payloads and attempt history. Removing a membership removes its environment grants and takes effect on subsequent requests. In GitHub mode, environment creation targets an existing organization and endpoint moves stay within that organization.
 
-After GitHub sign-in, an existing authenticator goes directly to the code prompt. First-time setup displays the Supabase QR code and a manual setup key. Sign-in redirects to the inspector once the session check allows access and any enrolled authenticator has been verified. Axum's session check continues to return HTTP 403 for denied sessions and supplies `X-Inspector-Access: mfa-required` when completing MFA can unlock the membership.
+After GitHub sign-in, an existing authenticator goes directly to the code prompt. First-time setup displays the Supabase QR code and a manual setup key. Axum requires a verified Supabase token with both `aal2` and the `totp` authentication method for administrator permissions. The sign-in check returns HTTP 403 with `X-Inspector-Access: mfa-required` when an administrator still needs TOTP, even if another organization grants non-administrative access. The API continues to apply those non-administrative grants with their existing scope.
 
-Next.js sends the current Supabase access token alongside the internal service token. Axum verifies it against the configured Supabase Auth service, checks its issuer and user ID, and requires an eligible membership. The legacy password mode is available for existing installations that have not configured Supabase in either service.
+Next.js sends the current Supabase access token alongside the internal service token. Axum verifies it against the configured Supabase Auth service, checks its issuer, user ID and session ID, and requires an active inspector session and eligible membership. A fresh sign-in registers its session using the private Next.js to Axum connection. Accounts with cookies from before migration `0017` have to sign out and sign back in after rollout. Supabase token refresh and TOTP verification keep the same session ID. The legacy password mode is available for existing installations that have not configured Supabase in either service.
 
 Send the token in the `Authorization: Bearer <token>` header. Keep it server-side and use HTTPS outside local development. Operator responses carry `Cache-Control: no-store`.
 
+#### Try email and password locally
+
+Set `SUPABASE_EMAIL_PASSWORD_ENABLED=true` in both Next.js and Axum and restart them. With Compose, set it in `.env.compose`. Use a Supabase project with its Email provider enabled. Sign in with GitHub and finish any TOTP prompt. From the inspector, open **Set up email login** and set a password from that fresh session. This requires an existing GitHub identity with a verified primary email and inspector access.
+
+Open `/auth/email` in a separate browser profile and sign in with that same email and the new password. Check that the inspector shows the same memberships and that administrator access still prompts for TOTP. The opt-in is off by default. This flow covers existing GitHub accounts. New email-only identities, confirmation and password recovery are tracked in the MVP checklist.
+
+#### Create an organization and invite its first administrator
+
+For a fresh installation with no owner, apply the migrations and connect as the trusted PostgreSQL migration or administrator role. Set `PGDATABASE` or `PGSERVICE` explicitly and set `APP_ORIGIN` to the inspector’s origin. Run the command with the configured Supabase issuer and the future owner’s verified GitHub email.
+
+```sh
+node tools/owner_bootstrap.mjs https://<project-ref>.supabase.co/auth/v1 owner@example.test
+```
+
+Share the resulting link privately with that person. Reissuing replaces the previous link. It expires after 48 hours and can be consumed once. The recipient signs in with GitHub, accepts and verifies TOTP to use the owner controls. The bootstrap command is unavailable once an owner exists.
+
+Older installations can still use the database administrator provisioning procedure with the user’s Supabase UID and configured issuer.
+
+```sql
+INSERT INTO webhook_installation_owners (issuer, subject)
+VALUES ('https://<project-ref>.supabase.co/auth/v1', '<supabase-user-uuid>');
+```
+
+The owner signs in with GitHub and verifies TOTP, then opens **New organization**. Enter the organization name and the first administrator's verified GitHub email. Copy the invitation link from the dialog and share it manually. The link expires after 48 hours and can be used once. Keep it private.
+
+The recipient opens the link, continues with GitHub, accepts the invitation and verifies or sets up TOTP. After acceptance, they can return to the inspector home page to finish sign-in. Through the original expiry, the same recipient can also reopen the link while their administrator membership is active. Resuming sign-in leaves the membership as it was.
+
+The inspector shows the organization before its first project exists. Use **Create your first project** to enter the project and environment names. After that, **Projects & environments → New project** creates another project and **Add environment** creates an environment in an existing project. Use **Endpoint settings** to create an endpoint in an existing environment, configure forwarding, or move an endpoint. Installation ownership alone grants no access to an organization's events. Self-hosted local invitation links use the address of that installation and work only where it is reachable.
+
+To revoke an unused first-administrator invitation, the PostgreSQL administrator can set `revoked_at` on the organization's pending row in `webhook_organization_invitations`. After applying migration `0010`, the owner who created the organization can use **New organization → Reissue a link** and enter the original organization name and the corrected address. Copy and share the new link manually. It expires after 48 hours and invalidates the previous link. Once the organization has members or its first invitation has been accepted, this path is unavailable. Owner recovery is documented separately in the design.
+
+If an organization has no administrator, the installation owner can use **New organization → Recover an administrator**. Confirm that the organization authorized the representative, select a reason and enter the representative’s verified GitHub email. Share the link privately. The representative accepts it with GitHub and verifies TOTP. The audit records the owner’s nomination and the representative’s acceptance. The owner’s own access stays governed by their existing memberships.
+
+#### Replace the installation owner
+
+Verify the identity and authorization of the replacement through the installation’s recovery procedure. Have the replacement sign in to this inspector with GitHub so the local registry can confirm their verified email and Supabase UID. The replacement can stay at the access screen until their role is assigned. Connect to the intended PostgreSQL database as its trusted migration or administrator role, using explicit `PGDATABASE` or `PGSERVICE`.
+
+```sh
+node tools/owner_recover.mjs https://<project-ref>.supabase.co/auth/v1 <current-owner-uid> <replacement-owner-uid>
+```
+
+The operation transfers installation ownership, revokes the outgoing owner’s inspector sessions and records the PostgreSQL role that performed it. Organization roles and environment grants for both accounts remain in place. The new owner still needs TOTP. The outgoing owner can sign in again to use any organization membership they retain. Review recovery actions through the trusted database administrator role, since they belong to the installation as a whole.
+
+#### Manage and audit organization members
+
+In GitHub operator mode, an organization administrator who has verified TOTP can open **Members**, choose an organization, and create a manual invitation for the recipient's verified GitHub email. Administrators get the whole organization. Maintainers and developers receive only the selected environments. Copy the link when it is created and share it with the recipient. It expires after 48 hours.
+
+To offer **Send invitation by email**, set `RESEND_API_KEY`, `RESEND_INVITATION_FROM`, and `RESEND_INVITATION_TEMPLATE_ID` in the frontend server environment. Use a sending-only key and a published Resend template with a required string variable named `INVITATION_URL`. Set `APP_ORIGIN` to the inspector's HTTPS origin that recipients can reach. For a first test without a verified domain, use `Webhook Inspector <onboarding@resend.dev>` and the email associated with your Resend account. Disable link tracking on the sending domain so the link opens the inspector directly. Administrators can still copy the invitation after a delivery submission or a send error.
+
+Use **Revoke** beside a pending invitation to invalidate its link, or beside an active member to remove their access to that organization. Confirm the action in the same row. Revoked members can keep using any other organization they belong to. Administrators can revoke other members, and their own row is marked **You**. This keeps at least one administrator able to manage that organization. First-administrator invitations created during organization setup use the separate workflow above.
+
+Use **Edit access** beside another member to change the role and environment grants together. An administrator covers the whole organization. Maintainers and developers require at least one environment from that organization. Axum checks the current grants on every request, including requests from sessions opened before the change.
+
+Open **Members → View audit log** to see the latest 50 entries for the selected organization. A current administrator with verified TOTP can see actor IDs, resource IDs, timestamps, and the previous and new roles or environment IDs for permission changes. The audit log excludes payloads, invitation links, and capture keys. Recording starts when the audit migrations are applied.
+
+#### Review imported endpoints
+
+Migration `0006` marks endpoints already in the default **Unassigned** environment as pending review. Endpoints that were already assigned keep their access rules. Endpoints created after the migration are ready for use, including new ones created in **Unassigned**.
+
+Pending endpoints keep their capture URLs and continue to receive webhooks. The existing forwarding configuration stays active. Team accounts, including organization administrators, cannot list pending endpoints, inspect or download their events, replay them, or change their assignment or destination.
+
+Review the endpoint and its full history before releasing it. Leave it pending if the history belongs to more than one organization or its ownership is unclear. In a private password-mode installation, the operator approves it by moving it to a named environment in **Endpoint settings**. In a GitHub-mode installation, connect as the PostgreSQL migration or administrator role using explicit `PGDATABASE` or `PGSERVICE` and run the following commands from the repository root. The inventory shows capture counts and dates. The approval assigns the verified environment and releases the existing history in one update.
+
+```sh
+just review-imports
+node tools/review_imports.mjs targets
+node tools/review_imports.mjs approve <endpoint-uuid> <environment-uuid>
+```
+
+#### Replace a capture URL
+
+Open **Endpoint settings → Replace webhook URL** and confirm the change. Update the provider to use the resulting URL. New requests to the old URL return 404 as soon as the change commits. The endpoint, events, delivery attempts, and destination keep their existing identifiers and configuration.
+
 | Method and route | Behavior |
 | --- | --- |
-| `GET /api/events` | Return the latest 50 event summaries, newest first. Pass `environment_id` to filter before applying the limit. |
+| `GET /api/events` | Return up to 50 event summaries, newest first. Combine `organization_id`, `project_id`, `environment_id`, `endpoint_id` and the RFC3339 range `received_from` (inclusive) and `received_before` (exclusive). Pass `next_before` as `before` for the previous page. |
 | `GET /api/events/{id}` | Return event metadata and redacted or byte-safe header values. |
 | `GET /api/events/{id}/payload` | Return a text preview or a binary or empty indicator. |
 | `GET /api/events/{id}/body` | Download the original bytes as an attachment. |
@@ -53,7 +126,10 @@ Send the token in the `Authorization: Bearer <token>` header. Keep it server-sid
 | `GET /api/endpoints`, `POST /api/endpoints` | List endpoints or provision one with a JSON `name`. Use `?after={id}` for another endpoint page. An optional `environment_id` filters the list or assigns the new endpoint. |
 | `GET /api/endpoints/{id}/destination`, `PUT /api/endpoints/{id}/destination` | Read or save a destination with JSON `url` and `enabled`. |
 | `PUT /api/endpoints/{id}/environment` | Move an endpoint with a JSON `environment_id`. Its URL and event history are preserved. |
+| `POST /api/endpoints/{id}/rotate-key` | Replace the capture key using the JSON field `current_key`. A stale key returns 404 and leaves the newer URL in place. |
 | `GET /api/environments`, `POST /api/environments` | List environments with their application and organization, or create a grouping with `organization_name`, `project_name`, and `name`. Follow `next_after` with `?after={id}` for another page. |
+| `PUT /api/organizations/{organization}/members/{member}` | Update another member’s `role` and `environment_ids`. Requires a current organization administrator with verified TOTP. |
+| `GET /api/organizations/{organization}/audit` | Return up to 50 audit entries for the selected organization. Requires a current organization administrator with verified TOTP. |
 
 ## Commands and merge checks
 
@@ -65,6 +141,7 @@ Send the token in the `Authorization: Bearer <token>` header. Keep it server-sid
 | `just lint`, `just compile` | Clippy or compilation checks on their own. |
 | `just test-core` | Run the core package tests with Nextest. |
 | `just test-all`, `just doctest` | Run workspace tests and doctests, or run only doctests. |
+| `just measure-latency` | Measure capture acknowledgment, queue wait and delivery on a loopback PostgreSQL fixture and receiver. Uses the disposable `TEST_DATABASE_URL`. |
 | `just audit`, `just unused-deps` | Enforce Cargo Deny policy and check for unused dependencies with Cargo Machete. |
 | `just architecture` | Check the allowed internal crate edges and the resolved core dependency graph. |
 | `just coverage` | Run the instrumented workspace tests and write `backend/target/coverage.lcov`. |

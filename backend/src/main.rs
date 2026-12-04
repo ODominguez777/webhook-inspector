@@ -1,6 +1,7 @@
 mod capture;
 mod delivery;
 mod inspection;
+mod installation;
 mod organization;
 mod supabase;
 

@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { inspectDemo } from "@/lib/server/demo";
 import { problem } from "@/lib/server/http";
+import { emailCreatedInvitation } from "@/lib/server/invitation-email";
 import {
     operatorAccessToken,
     supabaseOperatorMode,
@@ -27,6 +28,22 @@ async function handle(
     if (request.method !== "GET" && !isSameOrigin(request))
         return problem(403, "This request must come from the inspector.");
     const individual = supabaseOperatorMode();
+    if (
+        !individual &&
+        [
+            "installation",
+            "reissue-initial-invitation",
+            "recover-organization",
+            "organizations",
+            "accept-invitation",
+            "members",
+            "audit",
+            "member-access",
+            "member-invitations",
+            "revoke-member-access",
+        ].includes(route.resource)
+    )
+        return problem(404, "This action could not be found.");
     const accessToken = individual ? await operatorAccessToken() : undefined;
     const session = getSession(
         individual ? undefined : request.cookies.get(sessionName(mode))?.value,
@@ -45,6 +62,17 @@ async function handle(
     }
     if (mode === "demo" && session)
         return inspectDemo(route, session, request.method, body);
+    if (body?.send_email === true && typeof body.email === "string") {
+        const { email, ...fields } = body;
+        delete fields.send_email;
+        const invitation = await proxyInspection(
+            request,
+            route,
+            { ...fields, email },
+            accessToken,
+        );
+        return emailCreatedInvitation(invitation, email);
+    }
     return proxyInspection(request, route, body, accessToken);
 }
 

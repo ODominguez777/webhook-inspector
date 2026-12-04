@@ -1,6 +1,5 @@
 "use server";
 
-import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import {
     type GithubAuthState,
@@ -10,6 +9,8 @@ import {
     githubAuthClient,
     readGithubAuthState,
     readGithubAuthStatus,
+    signOutGithub,
+    startGithubSignIn,
 } from "@/lib/server/github-auth";
 
 async function finishGithubAuth(
@@ -33,19 +34,12 @@ export async function updateGithubAuth(
         };
     const action = form.get("action");
     if (action === "login") {
-        const origin =
-            process.env.APP_ORIGIN ?? (await headers()).get("origin");
-        if (!origin) return { error: "The sign-in origin is unavailable." };
-        const { data, error } = await client.auth.signInWithOAuth({
-            provider: "github",
-            options: { redirectTo: new URL("/auth/callback", origin).href },
-        });
-        if (error || !data.url)
-            return { error: "GitHub sign-in could not start." };
-        redirect(data.url);
+        const { url, error } = await startGithubSignIn(client);
+        if (!url) return { error };
+        redirect(url);
     }
     if (action === "logout") {
-        const { error } = await client.auth.signOut({ scope: "local" });
+        const { error } = await signOutGithub(client);
         return error
             ? { ...previous, error: "Could not cancel sign-in. Try again." }
             : { status: "signed-out" };

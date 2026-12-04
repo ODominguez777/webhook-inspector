@@ -1,5 +1,10 @@
 export type InspectorAccess =
-    "allowed" | "mfa-required" | "forbidden" | "unavailable" | "preview";
+    | "allowed"
+    | "mfa-required"
+    | "forbidden"
+    | "expired"
+    | "unavailable"
+    | "preview";
 
 export type GithubAuthState = {
     status?: "signed-out" | "mfa" | "verified";

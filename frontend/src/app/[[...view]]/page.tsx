@@ -3,10 +3,14 @@ import { notFound, redirect } from "next/navigation";
 import { Inspector } from "@/features/inspector/inspector";
 import { eventUrl, uuidPattern } from "@/lib/contracts";
 import {
+    githubAuthClient,
+    githubEmailPasswordEnabled,
+    githubPasswordAccount,
     inspectorSessionAccess,
     operatorAccessToken,
     supabaseOperatorMode,
 } from "@/lib/server/github-auth";
+import { invitationEmailSettings } from "@/lib/server/invitation-email";
 import { appMode, getSession, sessionName } from "@/lib/server/session";
 
 export default async function InspectorPage({
@@ -25,7 +29,8 @@ export default async function InspectorPage({
     )
         notFound();
     const mode = appMode();
-    if (supabaseOperatorMode()) {
+    const individual = supabaseOperatorMode();
+    if (individual) {
         const token = await operatorAccessToken(false);
         if (!token) redirect("/auth/github");
         if ((await inspectorSessionAccess(token)) !== "allowed")
@@ -40,9 +45,20 @@ export default async function InspectorPage({
                 : `/login?returnTo=${returnTo}`,
         );
     }
+    const emailSetupClient = githubEmailPasswordEnabled()
+        ? await githubAuthClient(false)
+        : null;
     return (
         <Inspector
             demo={mode === "demo"}
+            individual={individual}
+            canSetUpEmailLogin={
+                emailSetupClient !== null &&
+                Boolean(await githubPasswordAccount(emailSetupClient))
+            }
+            invitationEmailEnabled={
+                individual && Boolean(invitationEmailSettings())
+            }
             webhookBase={
                 mode === "operator"
                     ? (process.env.PUBLIC_WEBHOOK_BASE_URL ?? "")

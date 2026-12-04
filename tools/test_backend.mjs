@@ -12,13 +12,25 @@ import { gzipSync } from "node:zlib";
 
 const dbUrl = new URL(process.env.TEST_DATABASE_URL ?? "missing:");
 assert.match(dbUrl.protocol, /^postgres(?:ql)?:$/, "Set TEST_DATABASE_URL to a PostgreSQL test database");
+const mode = process.argv[2];
+const measureLatency = mode === "--measure-latency";
+assert(process.argv.length === 2 || (measureLatency && process.argv.length === 3), "Unknown backend fixture arguments");
+if (measureLatency) {
+  assert(["127.0.0.1", "[::1]"].includes(dbUrl.hostname), "Use a disposable PostgreSQL fixture on loopback for latency measurements");
+  assert(/^\/[\w-]+$/.test(dbUrl.pathname), "Specify the fixture database by name");
+  assert([...dbUrl.searchParams.keys()].every((key) => key === "sslmode"), "Use the fixture URL without connection overrides");
+}
+const databaseHost = dbUrl.hostname.replace(/^\[|\]$/g, "");
+const loopbackConnection = measureLatency ? { PGHOSTADDR: databaseHost, PGSERVICE: undefined } : {};
 const backend = fileURLToPath(new URL("../backend/", import.meta.url));
-const binary = resolve(backend, "target", "debug", process.platform === "win32" ? "webhook-inspector.exe" : "webhook-inspector");
+const target = resolve(backend, process.env.CARGO_TARGET_DIR || "target");
+const binary = resolve(target, "debug", process.platform === "win32" ? "webhook-inspector.exe" : "webhook-inspector");
 const schema = "release_" + randomBytes(8).toString("hex");
 const token = randomBytes(32).toString("hex");
 const postgres = {
   ...process.env,
-  PGHOST: dbUrl.hostname.replace(/^\[|\]$/g, ""),
+  ...loopbackConnection,
+  PGHOST: databaseHost,
   PGPORT: dbUrl.port || "5432",
   PGDATABASE: decodeURIComponent(dbUrl.pathname.slice(1)),
   PGUSER: decodeURIComponent(dbUrl.username),
@@ -63,6 +75,7 @@ const downstreamPort = downstream.address().port;
 const downstreamUrl = "http://127.0.0.1:" + downstreamPort;
 const appEnv = {
   ...process.env,
+  ...loopbackConnection,
   DATABASE_URL: scopedUrl.toString(),
   OPERATOR_API_TOKEN: token,
   // The fixture exercises the operator API without a Supabase session.
@@ -206,15 +219,28 @@ async function verifyOrganization(legacyEndpoint, legacyEvent, legacyAttempt) {
   const admin = randomUUID();
   const developer = randomUUID();
   const outsider = randomUUID();
+  const defaultAdmin = randomUUID();
   sql(`INSERT INTO webhook_organization_memberships VALUES
     ('${issuer}', '${admin}', '${production.organization_id}', 'administrator'),
-    ('${issuer}', '${developer}', '${production.organization_id}', 'developer');
+    ('${issuer}', '${developer}', '${production.organization_id}', 'developer'),
+    ('${issuer}', '${defaultAdmin}', '${unassigned.organization_id}', 'administrator');
     INSERT INTO webhook_environment_grants VALUES
     ('${issuer}', '${developer}', '${production.organization_id}', '${production.id}');`);
   function allowed(subject, aal, environment, write, actorIssuer = issuer) {
     const actor = JSON.stringify({ issuer: actorIssuer, subject, aal });
     return sql(`SELECT webhook_can_access_environment('${actor}', '${environment}', ${write})`) === "t";
   }
+  function endpointAllowed(subject, endpoint, write) {
+    const actor = JSON.stringify({ issuer, subject, aal: "aal2" });
+    return sql(`SELECT webhook_can_access_endpoint('${actor}', '${endpoint}', ${write})`) === "t";
+  }
+  assert.equal(allowed(defaultAdmin, "aal2", unassigned.id, true), true);
+  assert.equal(endpointAllowed(defaultAdmin, legacyEndpoint, false), false);
+  assert.equal(endpointAllowed(defaultAdmin, legacyEndpoint, true), false);
+  const freshDefault = await (await api("/api/endpoints", { method: "POST", data: { name: "New unassigned fixture" }, status: 201 })).json();
+  assert.equal(endpointAllowed(defaultAdmin, freshDefault.id, true), true);
+  assert.equal(await ingress(`/webhooks/${legacy.ingest_key}`, Buffer.from("received during review")), 202);
+  assert.equal((await readEvents(unassigned.id)).length, 2);
   assert.equal(allowed(admin, "aal1", production.id, false), false);
   assert.equal(allowed(admin, "aal2", production.id, true), true);
   assert.equal(allowed(admin, "aal2", other.id, false), false);
@@ -232,23 +258,29 @@ async function verifyOrganization(legacyEndpoint, legacyEvent, legacyAttempt) {
   const move = (environment_id, status, authorize = true) => api(assignment, { method: "PUT", data: { environment_id }, status, authorize });
   await move(production.id, 401, false);
   await move(randomUUID(), 404);
+  await move(unassigned.id, 204);
+  assert.equal(endpointAllowed(defaultAdmin, legacyEndpoint, false), false);
   await move(production.id, 204);
-  assert.deepEqual(await readEndpoints(unassigned.id), []);
+  assert.equal(endpointAllowed(admin, legacyEndpoint, true), true);
+  assert.equal(endpointAllowed(developer, legacyEndpoint, false), true);
+  assert.equal(endpointAllowed(defaultAdmin, legacyEndpoint, false), false);
+  assert.deepEqual((await readEndpoints(unassigned.id)).map(({ id }) => id), [freshDefault.id]);
   const [assigned] = await readEndpoints(production.id);
   assert.deepEqual(assigned, { ...legacy, environment_id: production.id });
   assert.deepEqual(await readEvents(unassigned.id), []);
   assert.deepEqual(await readEvents(other.id), []);
-  assert.equal((await readEvents(production.id))[0].id, legacyEvent);
+  assert((await readEvents(production.id)).some(({ id }) => id === legacyEvent));
   assert.deepEqual(Buffer.from(await (await api(`/api/events/${legacyEvent}/body`)).arrayBuffer()), Buffer.from([0, 255, 128]));
   const { attempts } = await (await api(`/api/events/${legacyEvent}/attempts`)).json();
   assert.equal(attempts[0].id, legacyAttempt);
   assert.equal(attempts[0].response_status, 204);
   assert.equal(await ingress(`/webhooks/${legacy.ingest_key}`, Buffer.from("still valid")), 202);
-  assert.equal((await readEvents(production.id)).length, 2);
+  assert.equal((await readEvents(production.id)).length, 3);
   const newEndpoint = await (await api("/api/endpoints", { method: "POST", data: { name: "New fixture", environment_id: other.id }, status: 201 })).json();
   assert.equal(newEndpoint.environment_id, other.id);
   await api("/api/endpoints", { method: "POST", data: { name: "Missing scope", environment_id: randomUUID() }, status: 404 });
   await api("/api/events?environment_id=invalid", { status: 400 });
+  await verifyEventHistory(production.id, legacyEndpoint, newEndpoint.id);
   sql(`INSERT INTO webhook_environments (project_id, name) SELECT '${other.project_id}', 'Page fixture ' || i FROM generate_series(1, 100) AS i`);
   const first = await (await api("/api/environments")).json();
   assert.equal(first.environments.length, 100);
@@ -259,11 +291,168 @@ async function verifyOrganization(legacyEndpoint, legacyEvent, legacyAttempt) {
   assert(second.environments.every(({ id }) => !first.environments.some((row) => row.id === id)));
 }
 
+async function verifyEventHistory(environment, endpoint, otherEndpoint) {
+  const from = "2026-02-01T10:00:00.000Z";
+  const before = "2026-02-01T10:00:01.000Z";
+  const tied = "2026-02-01T10:00:00.125Z";
+  const otherInScope = sql(`INSERT INTO webhook_endpoints (environment_id, ingest_key, name)
+    VALUES ('${environment}', 'history-endpoint-fixture', 'History endpoint fixture') RETURNING id`);
+  sql(`INSERT INTO webhook_events (endpoint_id, received_at, method, request_target, headers, body)
+    SELECT '${endpoint}'::uuid, '${tied}'::timestamptz, 'POST', '/history', '[]'::jsonb, ''::bytea FROM generate_series(1, 52)
+    UNION ALL SELECT '${endpoint}', '${from}', 'POST', '/start', '[]', ''
+    UNION ALL SELECT '${endpoint}', '${before}', 'POST', '/end', '[]', ''
+    UNION ALL SELECT '${endpoint}', '2026-02-01T09:59:59.999Z', 'POST', '/outside', '[]', ''
+    UNION ALL SELECT '${otherInScope}', '${tied}', 'POST', '/other-endpoint', '[]', ''
+    UNION ALL SELECT '${otherEndpoint}', '${tied}', 'POST', '/other-environment', '[]', ''`);
+  const expected = sql(`SELECT id FROM webhook_events WHERE endpoint_id='${endpoint}'
+    AND received_at >= '${from}' AND received_at < '${before}' ORDER BY received_at DESC, id DESC`).split(/\r?\n/);
+  const query = new URLSearchParams({ environment_id: environment, endpoint_id: endpoint, received_from: from, received_before: before });
+  const first = await (await api(`/api/events?${query}`)).json();
+  assert.equal(expected.length, 53);
+  assert.equal(first.events.map(({ id }) => id).join(","), expected.slice(0, 50).join(","), "first page applies endpoint and date filters and sorts by timestamp and id");
+  assert.match(first.next_before, /^[A-Za-z0-9_-]+$/);
+
+  sql(`INSERT INTO webhook_events (endpoint_id, received_at, method, request_target, headers, body)
+    VALUES ('${endpoint}', '2026-02-01T10:00:00.500Z', 'POST', '/newer-event', '[]', '')`);
+  query.set("before", first.next_before);
+  const second = await (await api(`/api/events?${query}`)).json();
+  assert.deepEqual(second.events.map(({ id }) => id), expected.slice(50));
+  assert.equal(second.next_before, null);
+
+  const [project, organization] = sql(`SELECT project.id, project.organization_id
+    FROM webhook_environments AS environment JOIN webhook_projects AS project
+      ON project.id = environment.project_id WHERE environment.id = '${environment}'`).split("|");
+  const eventScope = new URLSearchParams({ endpoint_id: endpoint, organization_id: organization, project_id: project });
+  const matching = await (await api(`/api/events?${eventScope}`)).json();
+  assert(matching.events.length > 0);
+  for (const field of ["organization_id", "project_id"]) {
+    const mismatch = new URLSearchParams(eventScope);
+    mismatch.set(field, randomUUID());
+    const result = await (await api(`/api/events?${mismatch}`)).json();
+    assert.deepEqual(result, { events: [], next_before: null });
+  }
+
+  for (const invalid of [
+    "organization_id=invalid",
+    "project_id=invalid",
+    "endpoint_id=invalid",
+    "received_from=2026-02-01",
+    "received_before=invalid",
+    `received_from=${before}&received_before=${from}`,
+    "before=invalid",
+  ]) {
+    await api(`/api/events?${invalid}`, { status: 400 });
+  }
+}
+
+function verifyInitialInvitationReissue() {
+  const issuer = "https://reissue-fixture.example.test/auth/v1";
+  const owner = randomUUID();
+  const otherOwner = randomUUID();
+  const recipient = randomUUID();
+  const name = "First administrator reissue fixture";
+  const oldEmail = "old-admin@example.test";
+  const newEmail = "new-admin@example.test";
+  sql(`INSERT INTO webhook_installation_owners (issuer, subject) VALUES ('${issuer}', '${owner}'), ('${issuer}', '${otherOwner}')`);
+  const [created, organization, oldToken] = sql(`SELECT * FROM webhook_create_organization_invitation('${issuer}', '${owner}', '${name}', '${oldEmail}')`).split("|");
+  assert.equal(created, "created");
+  const reissue = (subject) => sql(`SELECT * FROM webhook_reissue_initial_invitation('${issuer}', '${subject}', '${name}', '${newEmail}')`).split("|");
+  const accept = (email, invitation) => sql(`SELECT webhook_accept_organization_invitation('${issuer}', '${recipient}', '${email}', '${invitation}')`);
+
+  assert.equal(reissue(recipient)[0], "forbidden");
+  assert.equal(reissue(otherOwner)[0], "unavailable");
+  sql(`UPDATE webhook_organization_invitations SET revoked_at = now() WHERE organization_id = '${organization}'`);
+  const [reissued, sameOrganization, newToken] = reissue(owner);
+  assert.equal(reissued, "created");
+  assert.equal(sameOrganization, organization);
+  assert.match(newToken, /^[a-f0-9]{64}$/);
+  assert.notEqual(newToken, oldToken);
+  assert.equal(accept(newEmail, oldToken), "f");
+  assert.equal(accept(oldEmail, newToken), "f");
+  assert.equal(accept(newEmail, newToken), "t");
+  assert.equal(reissue(owner)[0], "unavailable");
+  assert.equal(sql(`SELECT role FROM webhook_organization_memberships WHERE issuer = '${issuer}' AND subject = '${recipient}' AND organization_id = '${organization}'`), "administrator");
+
+  const populatedName = "Already populated reissue fixture";
+  const [, populated] = sql(`SELECT * FROM webhook_create_organization_invitation('${issuer}', '${owner}', '${populatedName}', '${oldEmail}')`).split("|");
+  sql(`INSERT INTO webhook_organization_memberships (issuer, subject, organization_id, role) VALUES ('${issuer}', '${recipient}', '${populated}', 'administrator')`);
+  assert.equal(sql(`SELECT status FROM webhook_reissue_initial_invitation('${issuer}', '${owner}', '${populatedName}', '${newEmail}')`), "unavailable");
+}
+
+function milliseconds(samples) {
+  assert(samples.every((value) => Number.isFinite(value) && value >= 0));
+  const sorted = [...samples].sort((a, b) => a - b);
+  const percentile = (fraction) => Number(sorted[Math.ceil(sorted.length * fraction) - 1].toFixed(2));
+  return { p50: percentile(0.5), p95: percentile(0.95), max: percentile(1) };
+}
+
+async function rehearseLatency() {
+  const samples = 40;
+  const bodyBytes = 1024;
+  const pauseAfterAckMs = 55;
+  const destination = "/latency-rehearsal";
+  const endpoint = await (await api("/api/endpoints", {
+    method: "POST", data: { name: "Synthetic latency fixture" }, status: 201,
+  })).json();
+  assert.match(endpoint.id, /^[0-9a-f-]{36}$/);
+  await api(`/api/endpoints/${endpoint.id}/destination`, {
+    method: "PUT", data: { url: downstreamUrl + destination, enabled: true },
+  });
+  const capturePath = "/webhooks/" + endpoint.ingest_key;
+  const timings = () => JSON.parse(sql(`SELECT coalesce(json_agg(json_build_object(
+      'queueWait', 1000 * extract(epoch FROM attempt.started_at - attempt.queued_at),
+      'delivery', 1000 * extract(epoch FROM attempt.finished_at - attempt.started_at)
+    )), '[]'::json)
+    FROM webhook_delivery_attempts AS attempt
+    JOIN webhook_events AS event ON event.id = attempt.event_id
+    WHERE event.endpoint_id = '${endpoint.id}' AND attempt.trigger = 'forward'
+      AND attempt.state = 'succeeded' AND attempt.response_status = 204
+      AND event.request_target LIKE '%?sample=timed'`));
+  const body = Buffer.alloc(bodyBytes);
+  assert.equal(await ingress(capturePath + "?sample=warmup", body), 202);
+  await until(() => sql(`SELECT count(*) FROM webhook_delivery_attempts AS attempt
+    JOIN webhook_events AS event ON event.id = attempt.event_id
+    WHERE event.endpoint_id = '${endpoint.id}' AND attempt.state = 'succeeded'`) === "1", "latency warm-up delivery");
+
+  const acknowledgement = [];
+  for (let sequence = 1; sequence <= samples; sequence += 1) {
+    body.writeUInt32BE(sequence);
+    const start = performance.now();
+    const status = await ingress(capturePath + "?sample=timed", body);
+    acknowledgement.push(performance.now() - start);
+    assert.equal(status, 202);
+    await delay(pauseAfterAckMs);
+  }
+  const results = await until(() => {
+    const attempts = timings();
+    return attempts.length === samples ? attempts : null;
+  }, "all timed deliveries");
+  const received = observed.filter(({ url }) => url === destination);
+  assert.equal(received.length, samples + 1);
+  assert(received.every(({ body }) => body.length === bodyBytes));
+  assert.equal(new Set(received.map(({ body }) => body.readUInt32BE())).size, samples + 1);
+
+  console.log(JSON.stringify({
+    samples, warmupRequests: 1, bodyBytes, pauseAfterAckMs,
+    latencyMs: {
+      captureAcknowledgement: milliseconds(acknowledgement),
+      queueWait: milliseconds(results.map(({ queueWait }) => queueWait)),
+      delivery: milliseconds(results.map(({ delivery }) => delivery)),
+    },
+  }, null, 2));
+}
+
 async function main() {
   let schemaCreated = false;
   try {
     sql("CREATE SCHEMA " + schema, false);
     schemaCreated = true;
+    if (measureLatency) {
+      migrate(backend);
+      service = await launch();
+      await rehearseLatency();
+      return;
+    }
     await migrateLegacy();
     const legacyEndpoint = sql("INSERT INTO webhook_endpoints (name, ingest_key) VALUES ('Legacy fixture', 'legacy-organization-fixture') RETURNING id");
     const legacyEvent = sql(`INSERT INTO webhook_events (endpoint_id, method, request_target, headers, body) VALUES ('${legacyEndpoint}', 'POST', '/webhooks/legacy-organization-fixture', '[]', decode('00ff80', 'hex')) RETURNING id`);
@@ -272,6 +461,7 @@ async function main() {
     service = await launch();
     await api("/health", { authorize: false });
     await verifyOrganization(legacyEndpoint, legacyEvent, legacyAttempt);
+    verifyInitialInvitationReissue();
     await api("/api/events", { authorize: false, status: 401 });
     await api("/api/endpoints", { authorize: false, method: "POST", data: { name: "Unauthorized" }, status: 401 });
     const endpoint = await (await api("/api/endpoints", { method: "POST", data: { name: "Release fixture" }, status: 201 })).json();
@@ -422,6 +612,19 @@ async function main() {
     service = await launch();
     await latest(stale, "unknown");
     await latest(queued, "succeeded");
+
+    const rotationPath = `/api/endpoints/${endpoint.id}/rotate-key`;
+    const rotation = { method: "POST", data: { current_key: endpoint.ingest_key } };
+    const rotated = await (await api(rotationPath, rotation)).json();
+    assert.equal(rotated.id, endpoint.id);
+    assert.equal(rotated.environment_id, endpoint.environment_id);
+    assert.match(rotated.ingest_key, /^[a-f0-9]{64}$/);
+    assert.notEqual(rotated.ingest_key, endpoint.ingest_key);
+    await api(rotationPath, { ...rotation, status: 404 });
+    assert.equal(await ingress(capturePath, Buffer.alloc(0)), 404);
+    assert.equal(await ingress(`/webhooks/${rotated.ingest_key}`, Buffer.from("after key rotation")), 202);
+    assert.deepEqual(Buffer.from(await (await api(`/api/events/${compressedId}/body`)).arrayBuffer()), compressed);
+
     await stop(service);
     service = await launch({ ...appEnv, APP_MODE: "demo", DATABASE_URL: "", OPERATOR_API_TOKEN: "" });
     await api("/api/events", { status: 404, authorize: false });

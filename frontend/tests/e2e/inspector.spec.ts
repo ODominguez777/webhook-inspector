@@ -109,9 +109,9 @@ test("operator authenticates, inspects exact data, configures forwarding and rep
 
     await page.getByRole("button", { name: "Endpoint settings" }).click();
     const settings = page.getByRole("dialog", { name: "Endpoint settings" });
-    await expect(settings.getByLabel("Webhook URL")).toHaveValue(
-        "http://127.0.0.1:4313/webhooks/synthetic-ci-ingest-key",
-    );
+    await expect(
+        settings.getByLabel("Webhook URL", { exact: true }),
+    ).toHaveValue("http://127.0.0.1:4313/webhooks/synthetic-ci-ingest-key");
     await settings.getByRole("button", { name: "Copy URL" }).click();
     await expect(
         settings.getByRole("button", { name: "Copied" }),
@@ -168,9 +168,36 @@ test("operator authenticates, inspects exact data, configures forwarding and rep
     ).toHaveText(
         "Synthetic provisioning — Default organization / Default application / Unassigned",
     );
-    await expect(settings.getByLabel("Webhook URL")).toHaveValue(
-        /\/webhooks\/synthetic-/,
+    const urlField = settings.getByLabel("Webhook URL", { exact: true });
+    await expect(urlField).toHaveValue(/\/webhooks\/synthetic-/);
+    const oldUrl = await urlField.inputValue();
+    const oldKey = oldUrl.split("/").at(-1);
+    const newKey = "z".repeat(43);
+    let rotations = 0;
+    await page.route("**/api/endpoints/*/rotate-key", async (route) => {
+        rotations += 1;
+        expect(route.request().method()).toBe("POST");
+        expect(route.request().postDataJSON()).toEqual({ current_key: oldKey });
+        await route.fulfill({ json: { ingest_key: newKey } });
+    });
+    const replaceWebhookUrl = settings.getByRole("button", {
+        name: "Replace webhook URL",
+    });
+    await replaceWebhookUrl.click();
+    await expect(
+        settings.getByText(/current URL will stop accepting webhooks/),
+    ).toBeVisible();
+    await settings.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(urlField).toHaveValue(oldUrl);
+    expect(rotations).toBe(0);
+    await replaceWebhookUrl.click();
+    await settings
+        .getByRole("button", { name: "Replace URL", exact: true })
+        .click();
+    await expect(urlField).toHaveValue(
+        `${oldUrl.slice(0, oldUrl.lastIndexOf("/") + 1)}${newKey}`,
     );
+    expect(rotations).toBe(1);
     await settings.getByRole("button", { name: "Close dialog" }).click();
 
     await page.getByRole("button", { name: "Sign out" }).click();
@@ -196,7 +223,9 @@ test("waits for the capture endpoint from an older event before enabling its set
     const settings = page.getByRole("dialog", { name: "Endpoint settings" });
     const endpoint = settings.getByLabel("Selected endpoint");
     await expect(endpoint).toHaveValue("");
-    await expect(settings.getByLabel("Webhook URL")).toHaveCount(0);
+    await expect(
+        settings.getByLabel("Webhook URL", { exact: true }),
+    ).toHaveCount(0);
     await expect(settings.getByLabel("Endpoint environment")).toHaveCount(0);
     await settings.getByRole("button", { name: "Load more endpoints" }).click();
     await expect(endpoint.locator("option:checked")).toHaveText(
@@ -208,9 +237,50 @@ test("waits for the capture endpoint from an older event before enabling its set
                 "Build notifications — Default organization / Default application / Unassigned",
         }),
     ).toHaveCount(1);
-    await expect(settings.getByLabel("Webhook URL")).toHaveValue(
-        /\/webhooks\/synthetic-archive-ingest-key$/,
+    await expect(
+        settings.getByLabel("Webhook URL", { exact: true }),
+    ).toHaveValue(/\/webhooks\/synthetic-archive-ingest-key$/);
+});
+
+test("first endpoint setup does not show settings for an endpoint that does not exist", async ({
+    page,
+}) => {
+    await page.route(operatorOrigin + "/api/events", (route) =>
+        route.fulfill({ json: { events: [] } }),
     );
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    await page.route(operatorOrigin + "/api/endpoints", async (route) => {
+        await gate;
+        await route.fulfill({ json: { endpoints: [], next_after: null } });
+    });
+    await page.goto("/");
+    await page.getByLabel("Operator password").fill("example-local-passphrase");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByRole("button", { name: "Endpoint settings" }).click();
+    const settings = page.getByRole("dialog", { name: "Endpoint settings" });
+    try {
+        await expect(
+            settings.getByRole("status", { name: "Loading endpoints" }),
+        ).toBeVisible();
+        await expect(
+            settings.getByRole("heading", { name: "Webhook URL" }),
+        ).toHaveCount(0);
+        await expect(
+            settings.getByRole("heading", { name: "Forwarding" }),
+        ).toHaveCount(0);
+    } finally {
+        release();
+    }
+    await expect(
+        settings.getByRole("heading", { name: "No capture endpoints yet" }),
+    ).toBeVisible();
+    await settings.getByRole("button", { name: "Close dialog" }).click();
+    await expect(
+        page.getByRole("button", { name: "Set up an endpoint" }),
+    ).toBeVisible();
 });
 
 test("organizes existing endpoints and their captured events by environment", async ({
@@ -220,7 +290,12 @@ test("organizes existing endpoints and their captured events by environment", as
     await page.getByLabel("Operator password").fill("example-local-passphrase");
     await page.getByRole("button", { name: "Sign in" }).click();
 
-    const filter = page.getByLabel("Filter by environment");
+    const filter = page.getByRole("button", { name: /^Filter by environment/ });
+    const picker = page.getByRole("dialog", { name: "Filter by environment" });
+    const choose = async (name: string) => {
+        await filter.click();
+        await picker.getByRole("option", { name }).click();
+    };
     const links = page
         .getByRole("navigation", { name: "Captured events" })
         .getByRole("link");
@@ -251,29 +326,65 @@ test("organizes existing endpoints and their captured events by environment", as
             })
         ).status(),
     ).toBe(400);
-    await filter.selectOption({
-        label: "Default organization / Default application / Archive",
-    });
+    const anchor = (await filter.boundingBox())!;
+    await filter.click();
+    await expect(picker).toBeVisible();
+    const menu = (await picker.boundingBox())!;
+    expect(menu.x).toBeCloseTo(anchor.x);
+    expect(menu.y).toBeCloseTo(anchor.y + anchor.height + 6);
+    await expect(picker.getByText("Default application")).toBeVisible();
+    const all = picker.getByRole("option", { name: "All environments" });
+    await expect(all).toBeFocused();
+    await all.press("ArrowDown");
+    const archive = picker.getByRole("option", { name: "Archive" });
+    await expect(archive).toBeFocused();
+    await archive.press("Escape");
+    await expect(picker).toBeHidden();
+    await expect(filter).toBeFocused();
+    await filter.press("Enter");
+    await all.press("ArrowDown");
+    await archive.press("Enter");
+    await expect(filter).toContainText("Archive");
+    await expect(filter).toContainText("Default application");
     const empty = page.getByText("No requests captured in this environment.", {
         exact: true,
     });
     await expect(empty).toBeVisible();
-    await filter.selectOption({ label: "All environments" });
+    await expect(
+        page.getByRole("button", { name: "View webhook URL" }),
+    ).toBeVisible();
+    await choose("All environments");
     await expect(links).toHaveCount(2);
+
+    const staging = "Acme / Payments / Staging";
+    await page
+        .getByRole("button", { name: "Projects & environments", exact: true })
+        .click();
+    const projects = page.getByRole("dialog", {
+        name: "Projects & environments",
+        exact: true,
+    });
+    await projects.getByRole("button", { name: "New project" }).click();
+    await projects.getByLabel("Company").fill("Acme");
+    await projects.getByLabel("Project name").fill("Payments");
+    await projects.getByLabel("Environment name").fill("Staging");
+    await projects.getByRole("button", { name: "Create project" }).click();
+    await expect(projects.getByText("Staging", { exact: true })).toBeVisible();
+    await projects.getByRole("button", { name: "Close dialog" }).click();
 
     await page.getByRole("button", { name: "Endpoint settings" }).click();
     const settings = page.getByRole("dialog", { name: "Endpoint settings" });
+    await expect(
+        settings.getByRole("button", {
+            name: /^(New environment|New project)$/,
+        }),
+    ).toHaveCount(0);
     await settings.getByLabel("Selected endpoint").selectOption({
         label: "Build notifications — Default organization / Default application / Unassigned",
     });
-    const webhookUrl = await settings.getByLabel("Webhook URL").inputValue();
-    await settings.getByRole("button", { name: "New environment" }).click();
-    await settings.getByLabel("Company").fill("Acme");
-    await settings.getByLabel("App", { exact: true }).fill("Payments");
-    await settings.getByLabel("Environment name").fill("Staging");
-    await settings.getByRole("button", { name: "Create environment" }).click();
-
-    const staging = "Acme / Payments / Staging";
+    const webhookUrl = await settings
+        .getByLabel("Webhook URL", { exact: true })
+        .inputValue();
     await settings
         .getByLabel("Endpoint environment")
         .selectOption({ label: staging });
@@ -281,14 +392,21 @@ test("organizes existing endpoints and their captured events by environment", as
     await expect(
         settings.getByRole("status").filter({ hasText: "Endpoint moved" }),
     ).toBeVisible();
-    await expect(settings.getByLabel("Webhook URL")).toHaveValue(webhookUrl);
+    await expect(
+        settings.getByLabel("Webhook URL", { exact: true }),
+    ).toHaveValue(webhookUrl);
     await settings.getByRole("button", { name: "Close dialog" }).click();
 
-    await filter.selectOption({
-        label: "Default organization / Default application / Unassigned",
-    });
+    await choose("Unassigned");
     await expect(empty).toBeVisible();
-    await filter.selectOption({ label: staging });
+    await filter.click();
+    await expect(
+        picker.getByRole("group", { name: "Payments Acme" }),
+    ).toBeVisible();
+    await picker
+        .getByRole("button", { name: "Close environment filter" })
+        .click();
+    await choose("Staging");
     await expect(links).toHaveCount(2);
     await links.first().click();
     await expect(page).toHaveURL(detailUrl);
@@ -315,6 +433,197 @@ test("organizes existing endpoints and their captured events by environment", as
         `/api/endpoints?environment_id=${stagingId}`,
     );
     expect((await scoped.json()).endpoints).toHaveLength(2);
+
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.goto("/");
+    const mobileProjects = page.getByRole("button", {
+        name: "Projects & environments",
+        exact: true,
+    });
+    await expect(
+        mobileProjects.getByText("Projects", { exact: true }),
+    ).toBeVisible();
+    expect((await mobileProjects.boundingBox())!.height).toBeGreaterThanOrEqual(
+        44,
+    );
+    expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(375);
+    await filter.click();
+    await expect(picker).toBeVisible();
+    const sheet = (await picker.boundingBox())!;
+    expect(sheet.x).toBe(0);
+    expect(sheet.width).toBe(375);
+    expect(sheet.y + sheet.height).toBe(812);
+    await picker.getByRole("option", { name: "Archive" }).click();
+    await expect(filter).toContainText("Archive");
+    await expect(empty).toBeVisible();
+    await page.getByRole("button", { name: "View webhook URL" }).click();
+    await expect(
+        settings.getByLabel("Selected endpoint").locator("option:checked"),
+    ).toHaveText(
+        "Build notifications — Default organization / Default application / Archive",
+    );
+    await settings.getByRole("button", { name: "Close dialog" }).click();
+
+    // The project scope can cross the current environment and still offer endpoints
+    // from later pages. Applying it clears the incompatible environment.
+    await page.getByText("History filters", { exact: true }).click();
+    await page.getByLabel("Project", { exact: true }).selectOption({
+        label: "Acme / Payments",
+    });
+    const endpointOptions = page
+        .getByLabel("Endpoint", { exact: true })
+        .locator("option");
+    await expect(endpointOptions).toHaveCount(3);
+    await expect(
+        endpointOptions.filter({ hasText: "Staging checkout" }),
+    ).toHaveCount(1);
+    const applyFilters = page.getByRole("button", { name: "Apply filters" });
+    const byProject = page.waitForResponse((response) => {
+        const { pathname, searchParams } = new URL(response.url());
+        return (
+            pathname === "/api/events" &&
+            searchParams.has("project_id") &&
+            !searchParams.has("environment_id") &&
+            !searchParams.has("organization_id")
+        );
+    });
+    await applyFilters.click();
+    expect((await byProject).ok()).toBeTruthy();
+    await expect(filter).toContainText("All environments");
+    await expect(links).toHaveCount(2);
+    await filter.click();
+    await expect(
+        picker.getByRole("option", { name: "Archive", exact: true }),
+    ).toHaveCount(0);
+    await picker
+        .getByRole("button", { name: "Close environment filter" })
+        .click();
+    await page.getByText("History filters", { exact: true }).click();
+
+    await page.getByLabel("Organization", { exact: true }).selectOption({
+        label: "Default organization",
+    });
+    await expect(page.getByLabel("Project", { exact: true })).toHaveValue("");
+    const byOrganization = page.waitForResponse((response) => {
+        const { pathname, searchParams } = new URL(response.url());
+        return (
+            pathname === "/api/events" &&
+            searchParams.has("organization_id") &&
+            !searchParams.has("project_id") &&
+            !searchParams.has("environment_id")
+        );
+    });
+    await applyFilters.click();
+    expect((await byOrganization).ok()).toBeTruthy();
+    await expect(
+        page.getByText("No requests match these filters."),
+    ).toBeVisible();
+    expect(
+        (await page.request.get("/api/events?project_id=bad")).status(),
+    ).toBe(400);
+    expect(
+        (await page.request.get("/api/events?organization_id=bad")).status(),
+    ).toBe(400);
+});
+
+test("filters UTC history, loads older pages, and preserves depth on refresh", async ({
+    page,
+}) => {
+    const seedHistory = async (count: number) => {
+        const response = await page.request.put(
+            "http://127.0.0.1:4313/test/events",
+            {
+                headers: { Authorization: `Bearer ${"7".repeat(64)}` },
+                data: { count },
+            },
+        );
+        expect(response.ok()).toBeTruthy();
+        return (await response.json()).endpoint_id;
+    };
+    const endpoint = await seedHistory(53);
+    try {
+        await page.setViewportSize({ width: 375, height: 812 });
+        await page.goto("/");
+        await page
+            .getByLabel("Operator password")
+            .fill("example-local-passphrase");
+        await page.getByRole("button", { name: "Sign in" }).click();
+
+        const links = page
+            .getByRole("navigation", { name: "Captured events" })
+            .getByRole("link");
+        await expect(links).toHaveCount(50);
+        const historyToggle = page.getByText("History filters", {
+            exact: true,
+        });
+        await expect(historyToggle).toBeVisible();
+        await historyToggle.click();
+        await page
+            .getByLabel("Endpoint", { exact: true })
+            .selectOption(endpoint);
+        await page.getByLabel("From date (UTC)").fill("2026-10-04");
+        await page.getByLabel("Through date (UTC)").fill("2026-10-04");
+        const applyFilters = page.getByRole("button", {
+            name: "Apply filters",
+        });
+        const filtered = page.waitForResponse((response) => {
+            const { pathname, searchParams } = new URL(response.url());
+            return (
+                pathname === "/api/events" &&
+                searchParams.get("endpoint_id") === endpoint &&
+                searchParams.get("received_from") ===
+                    "2026-10-04T00:00:00.000Z" &&
+                searchParams.get("received_before") ===
+                    "2026-10-05T00:00:00.000Z"
+            );
+        });
+        await applyFilters.click();
+        expect((await filtered).ok()).toBeTruthy();
+        await expect(links).toHaveCount(50);
+        await page.getByRole("button", { name: "Load older events" }).click();
+        await expect(links).toHaveCount(53);
+        expect(
+            new Set(
+                await links.evaluateAll((nodes) =>
+                    nodes.map((node) => node.getAttribute("href")),
+                ),
+            ).size,
+        ).toBe(53);
+
+        await seedHistory(54);
+        await page.getByRole("button", { name: "Refresh events" }).click();
+        await expect(links).toHaveCount(54);
+        await expect(
+            page.getByRole("button", { name: "Load older events" }),
+        ).toHaveCount(0);
+        expect(
+            await page.evaluate(() => document.documentElement.scrollWidth),
+        ).toBe(375);
+
+        await page.getByLabel("From date (UTC)").fill("2026-10-05");
+        await applyFilters.click();
+        await expect(
+            page
+                .getByRole("complementary", { name: "Event log" })
+                .getByRole("alert"),
+        ).toHaveText(
+            "The start date must be before or the same as the end date.",
+        );
+        await expect(links).toHaveCount(54);
+        await page.getByLabel("Through date (UTC)").fill("2026-10-05");
+        await applyFilters.click();
+        await expect(
+            page.getByText("No requests match these filters."),
+        ).toBeVisible();
+        await expect(links).toHaveCount(0);
+        await expect(
+            page.getByRole("button", { name: "Load older events" }),
+        ).toHaveCount(0);
+    } finally {
+        await seedHistory(0);
+    }
 });
 
 test("demo replay is simulated, session-scoped, and keyboard and mobile layouts are usable", async ({
@@ -327,7 +636,9 @@ test("demo replay is simulated, session-scoped, and keyboard and mobile layouts 
     const mobile = await mobileContext.newPage();
     await page.goto(demoUrl);
     await expect(page.getByText("Demo mode", { exact: true })).toBeVisible();
-    await expect(page.getByLabel("Filter by environment")).toHaveCount(0);
+    await expect(
+        page.getByRole("button", { name: /^Filter by environment/ }),
+    ).toHaveCount(0);
     await page.getByRole("tab", { name: "Delivery" }).click();
     await expect(
         page.getByRole("tabpanel").getByText("HTTP 503"),
@@ -384,6 +695,77 @@ test("demo replay is simulated, session-scoped, and keyboard and mobile layouts 
         mobile.getByRole("heading", { name: "Event log" }),
     ).toBeVisible();
     await mobileContext.close();
+});
+
+test("hides a previously open event after scoped access is lost", async ({
+    page,
+}) => {
+    let access: "allowed" | "transient" | "denied" = "allowed";
+    const historyPath = "/api/events";
+    const attemptsPath = `/api${detailUrl}/attempts`;
+    await page.route(
+        (url) => url.pathname === historyPath || url.pathname === attemptsPath,
+        (route) => {
+            if (access === "allowed") return route.continue();
+            if (access === "transient")
+                return route.fulfill({
+                    status: 503,
+                    json: { message: "Temporarily unavailable." },
+                });
+            if (new URL(route.request().url()).pathname === historyPath)
+                return route.fulfill({
+                    status: 403,
+                    json: { message: "Membership is unavailable." },
+                });
+            return route.fulfill({
+                status: 404,
+                json: { message: "This event could not be found." },
+            });
+        },
+    );
+
+    await page.goto(detailUrl);
+    await page.getByLabel("Operator password").fill("example-local-passphrase");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    const payload = page.getByRole("region", {
+        name: "Formatted JSON request body",
+    });
+    const links = page
+        .getByRole("navigation", { name: "Captured events" })
+        .getByRole("link");
+    await expect(payload).toBeVisible();
+    await expect(links).toHaveCount(2);
+
+    access = "transient";
+    const unavailable = page.waitForResponse(
+        (response) =>
+            new URL(response.url()).pathname === historyPath &&
+            response.status() === 503,
+    );
+    await page.getByRole("button", { name: "Refresh events" }).click();
+    await unavailable;
+    await expect(payload).toBeVisible();
+    await expect(links).toHaveCount(2);
+
+    access = "denied";
+    await page.getByRole("button", { name: "Refresh events" }).click();
+    const detailAlert = page
+        .getByRole("main", { name: "Event detail" })
+        .getByRole("alert");
+    await expect(
+        detailAlert.getByText("This event could not be found.", {
+            exact: true,
+        }),
+    ).toBeVisible();
+    await expect(payload).toHaveCount(0);
+    await expect(links).toHaveCount(0);
+    await expect(page).toHaveURL(detailUrl);
+
+    access = "transient";
+    await expect(
+        detailAlert.getByText("Temporarily unavailable.", { exact: true }),
+    ).toBeVisible();
+    await expect(payload).toHaveCount(0);
 });
 
 test("shows a loading state, an error, and recovery", async ({ page }) => {

@@ -7,6 +7,31 @@ use crate::{access::actor, postgres::PostgresWebhookStore};
 
 type EnvironmentRow = (Uuid, String, Uuid, String, Uuid, String);
 
+impl PostgresWebhookStore {
+    pub async fn list_member_organizations(
+        &self,
+        issuer: &str,
+        subject: Uuid,
+        verified_totp: bool,
+    ) -> Result<Vec<(Uuid, String, bool)>, OrganizationStoreError> {
+        sqlx::query_as(
+            "SELECT organization.id, organization.name,
+                    member.role = 'administrator' AND $3
+             FROM webhook_organization_memberships AS member
+             JOIN webhook_organizations AS organization ON organization.id = member.organization_id
+             WHERE member.issuer = $1 AND member.subject = $2
+               AND (member.role <> 'administrator' OR $3)
+             ORDER BY organization.name, organization.id",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .bind(verified_totp)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| OrganizationStoreError)
+    }
+}
+
 impl OrganizationStore for PostgresWebhookStore {
     async fn list_environments(
         &self,
@@ -79,13 +104,18 @@ impl OrganizationStore for PostgresWebhookStore {
         endpoint_id: Uuid,
         environment_id: Uuid,
     ) -> Result<bool, OrganizationStoreError> {
+        // Only the private operator can release a pending endpoint through assignment.
         let result = sqlx::query(
-            "UPDATE webhook_endpoints AS endpoint SET environment_id = environment.id
+            "UPDATE webhook_endpoints AS endpoint
+             SET environment_id = environment.id,
+                 review_pending = endpoint.review_pending
+                     AND environment.id = '00000000-0000-4000-8000-000000000003'
              FROM webhook_environments AS environment
              JOIN webhook_projects AS project ON project.id = environment.project_id
              WHERE endpoint.id = $1 AND environment.id = $2
                AND ($3::jsonb IS NULL OR (
-                   webhook_can_administer($3, project.organization_id)
+                   NOT endpoint.review_pending
+                   AND webhook_can_administer($3, project.organization_id)
                    AND EXISTS (
                        SELECT 1 FROM webhook_environments AS source
                        JOIN webhook_projects AS source_project ON source_project.id = source.project_id

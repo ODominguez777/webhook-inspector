@@ -69,6 +69,7 @@ const destinations = new Map([
     [endpointId, { url: "https://old.example.test/hook", enabled: true }],
 ]);
 const attempts = new Map();
+let extraEvents = [];
 
 async function requestBody(request) {
     const chunks = [];
@@ -116,6 +117,20 @@ createServer(async (request, response) => {
     if (path === "/health") return json(200, { ok: true });
     if (request.headers.authorization !== `Bearer ${process.env.FIXTURE_TOKEN}`)
         return json(401, {});
+    if (path === "/test/events" && method === "PUT") {
+        const { count } = await requestBody(request);
+        extraEvents = Array.from({ length: count }, (_, index) => ({
+            id: `10000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+            endpoint_id: archiveEndpointId,
+            method: "PUT",
+            received_at: new Date(
+                Date.UTC(2026, 9, 4, 15, index),
+            ).toISOString(),
+            request_path: "/webhooks/[redacted]",
+            delivery_state: "capture_only",
+        }));
+        return json(200, { endpoint_id: archiveEndpointId });
+    }
     const replays = [...attempts.values()].reverse().map(toAttempt);
     const current = {
         id: eventId,
@@ -134,19 +149,59 @@ createServer(async (request, response) => {
         delivery_state: "capture_only",
     };
     const environmentId = url.searchParams.get("environment_id");
-    if (path === "/api/events" && method === "GET")
+    if (path === "/api/events" && method === "GET") {
+        const organizationId = url.searchParams.get("organization_id");
+        const projectId = url.searchParams.get("project_id");
+        const endpoint = url.searchParams.get("endpoint_id");
+        const from = url.searchParams.get("received_from");
+        const until = url.searchParams.get("received_before");
+        const cursor = url.searchParams.get("before");
+        const rows = [...extraEvents, current, older]
+            .filter(({ endpoint_id: id, received_at }) => {
+                const environment = environments.get(
+                    endpoints.get(id).environment_id,
+                );
+                return (
+                    (!organizationId ||
+                        environment.organization_id === organizationId) &&
+                    (!projectId || environment.project_id === projectId) &&
+                    (!environmentId || environment.id === environmentId) &&
+                    (!endpoint || id === endpoint) &&
+                    (!from || Date.parse(received_at) >= Date.parse(from)) &&
+                    (!until || Date.parse(received_at) < Date.parse(until))
+                );
+            })
+            .sort(
+                (left, right) =>
+                    right.received_at.localeCompare(left.received_at) ||
+                    right.id.localeCompare(left.id),
+            );
+        const start = cursor
+            ? rows.findIndex(
+                  ({ id }) =>
+                      id === Buffer.from(cursor, "base64url").toString("utf8"),
+              ) + 1
+            : 0;
+        const events = rows.slice(start, start + 50);
         return json(200, {
-            events: [current, older].filter(
-                ({ endpoint_id: id }) =>
-                    !environmentId ||
-                    endpoints.get(id).environment_id === environmentId,
-            ),
+            events,
+            next_before:
+                start + 50 < rows.length
+                    ? Buffer.from(events.at(-1).id).toString("base64url")
+                    : null,
         });
+    }
     if (path === `/api/events/${oldId}`)
         return json(200, { ...older, headers: [] });
-    if (path === `/api/events/${oldId}/payload`)
+    if (
+        path === `/api/events/${oldId}/payload` ||
+        path === `/api/events/${archiveEventId}/payload`
+    )
         return json(200, { kind: "empty", text: null, size_bytes: 0 });
-    if (path === `/api/events/${oldId}/attempts`)
+    if (
+        path === `/api/events/${oldId}/attempts` ||
+        path === `/api/events/${archiveEventId}/attempts`
+    )
         return json(200, { attempts: [], next_before: null });
     if (path === `/api/events/${archiveEventId}`)
         return json(200, {

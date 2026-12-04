@@ -36,5 +36,5 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-    matcher: ["/", "/events/:path*", "/auth/github"],
+    matcher: ["/", "/events/:path*", "/auth/github", "/auth/email", "/invite"],
 };

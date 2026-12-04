@@ -231,14 +231,19 @@ export function Detail({
         }
     }
 
-    if (detail.error && !detail.data)
+    // The delivery poll also revalidates event scope for a directly opened event.
+    if (attempts.denied || (detail.error && !detail.data))
         return (
             <div className="detail-error">
                 <button className="button button-back" onClick={onBack}>
                     <ArrowLeft size={16} aria-hidden="true" /> Back to events
                 </button>
-                <ErrorMessage onRetry={detail.refresh}>
-                    {detail.error}
+                <ErrorMessage
+                    onRetry={
+                        attempts.denied ? attempts.refresh : detail.refresh
+                    }
+                >
+                    {attempts.denied ? attempts.error : detail.error}
                 </ErrorMessage>
             </div>
         );

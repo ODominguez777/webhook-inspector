@@ -9,6 +9,7 @@ type Resource<T> = {
     retry?: number;
     data?: T;
     error?: string;
+    denied?: boolean;
 };
 
 export function useResource<T>(
@@ -45,13 +46,22 @@ export function useResource<T>(
             } catch (error) {
                 if (controller.signal.aborted) return;
                 if (error instanceof ApiError && error.status === 401) expire();
-                setResource((previous) => ({
-                    path,
-                    revision,
-                    retry,
-                    data: previous.path === path ? previous.data : undefined,
-                    error: errorMessage(error),
-                }));
+                const accessDenied =
+                    error instanceof ApiError &&
+                    [401, 403, 404].includes(error.status);
+                setResource((previous) => {
+                    const samePath = previous.path === path;
+                    const denied =
+                        accessDenied || (samePath && previous.denied);
+                    return {
+                        path,
+                        revision,
+                        retry,
+                        data: samePath && !denied ? previous.data : undefined,
+                        error: errorMessage(error),
+                        denied,
+                    };
+                });
             } finally {
                 if (!controller.signal.aborted && interval)
                     timer = setTimeout(() => refresh(true), interval);

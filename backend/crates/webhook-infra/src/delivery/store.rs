@@ -36,7 +36,7 @@ impl DeliveryStore for PostgresWebhookStore {
              FROM webhook_endpoints AS endpoint
              LEFT JOIN webhook_forward_destinations AS destination ON endpoint.id = destination.endpoint_id
              WHERE endpoint.id = $1
-               AND webhook_can_access_environment($2, endpoint.environment_id, true)",
+               AND webhook_can_access_endpoint($2, endpoint.id, true)",
         )
         .bind(endpoint_id)
         .bind(actor())
@@ -58,6 +58,7 @@ impl DeliveryStore for PostgresWebhookStore {
         let (url, enabled) = sqlx::query_as(
             "INSERT INTO webhook_forward_destinations (endpoint_id, url, enabled)
              SELECT id, $2, $3 FROM webhook_endpoints WHERE id = $1
+               AND ($4::jsonb IS NULL OR NOT review_pending)
                AND webhook_can_access_environment($4, environment_id, true)
              FOR UPDATE
              ON CONFLICT (endpoint_id) DO UPDATE SET url = excluded.url, enabled = excluded.enabled
@@ -138,6 +139,7 @@ impl DeliveryStore for PostgresWebhookStore {
             "SELECT endpoint.id FROM webhook_events AS event
                 JOIN webhook_endpoints AS endpoint ON endpoint.id = event.endpoint_id
                 WHERE event.id = $1
+                  AND ($2::jsonb IS NULL OR NOT endpoint.review_pending)
                   AND webhook_can_access_environment($2, endpoint.environment_id, true)
                 FOR UPDATE OF event, endpoint",
         )
@@ -157,6 +159,7 @@ impl DeliveryStore for PostgresWebhookStore {
         .await
         .map_err(store_error)?;
 
+        let added = existing.is_none();
         let (id, state): (Uuid, String) = match existing {
             Some(existing) => existing,
             None => sqlx::query_as(
@@ -174,6 +177,19 @@ impl DeliveryStore for PostgresWebhookStore {
             .map_err(store_error)?
             .ok_or(DeliveryStoreError::NoEnabledDestination)?,
         };
+
+        if added {
+            let authorized: bool =
+                sqlx::query_scalar("SELECT webhook_audit_inspection($1, 'replay_requested', $2)")
+                    .bind(actor())
+                    .bind(event_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(store_error)?;
+            if !authorized {
+                return Err(DeliveryStoreError::NotFound);
+            }
+        }
 
         tx.commit().await.map_err(store_error)?;
         let state = state.parse().map_err(|_| DeliveryStoreError::Unavailable)?;

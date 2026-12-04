@@ -5,7 +5,10 @@ import { type FormEvent, useMemo, useState } from "react";
 import type { Endpoint, Environment } from "@/lib/contracts";
 import { ApiError, errorMessage, request } from "./api";
 import { useResource } from "./data";
+import { Dialog } from "./dialog";
 import { ErrorMessage, Spinner } from "./primitives";
+
+type Organization = { id: string; name: string };
 
 type EnvironmentsPage = {
     environments: Environment[];
@@ -72,11 +75,17 @@ export function EnvironmentOptions({
 
 function CreateEnvironment({
     initial,
+    organizationName,
+    organizations,
+    items,
     onCreated,
     onCancel,
     onExpired,
 }: {
     initial?: Environment;
+    organizationName?: string;
+    organizations?: Organization[];
+    items: Environment[];
     onCreated: (environment: Environment) => void;
     onCancel: () => void;
     onExpired: () => void;
@@ -87,6 +96,21 @@ function CreateEnvironment({
     async function create(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
         const fields = new FormData(event.currentTarget);
+        const company = String(fields.get("company-name") ?? "").trim();
+        const project = String(fields.get("app-name") ?? "").trim();
+        if (
+            !initial &&
+            items.some(
+                (item) =>
+                    item.organization_name === company &&
+                    item.project_name === project,
+            )
+        ) {
+            setError(
+                "This project already exists. Use Add environment on that project.",
+            );
+            return;
+        }
         setBusy(true);
         setError("");
         try {
@@ -95,8 +119,8 @@ function CreateEnvironment({
                 {
                     method: "POST",
                     data: {
-                        organization_name: fields.get("company-name"),
-                        project_name: fields.get("app-name"),
+                        organization_name: company,
+                        project_name: project,
                         name: fields.get("environment-name"),
                     },
                 },
@@ -112,22 +136,45 @@ function CreateEnvironment({
 
     return (
         <form className="create-form" onSubmit={create}>
+            <h3>{initial ? "New environment" : "New project"}</h3>
             <label htmlFor="company-name">Company</label>
-            <input
-                id="company-name"
-                name="company-name"
-                required
-                maxLength={100}
-                autoComplete="off"
-                defaultValue={initial?.organization_name}
-            />
-            <label htmlFor="app-name">App</label>
+            {organizations && !initial ? (
+                <select
+                    id="company-name"
+                    name="company-name"
+                    required
+                    defaultValue={organizationName ?? ""}
+                >
+                    <option value="" disabled>
+                        Choose an organization
+                    </option>
+                    {organizations.map(({ id, name }) => (
+                        <option key={id} value={name}>
+                            {name}
+                        </option>
+                    ))}
+                </select>
+            ) : (
+                <input
+                    id="company-name"
+                    name="company-name"
+                    required
+                    maxLength={100}
+                    autoComplete="off"
+                    readOnly={Boolean(initial)}
+                    defaultValue={
+                        initial?.organization_name ?? organizationName
+                    }
+                />
+            )}
+            <label htmlFor="app-name">Project name</label>
             <input
                 id="app-name"
                 name="app-name"
                 required
                 maxLength={100}
                 autoComplete="off"
+                readOnly={Boolean(initial)}
                 defaultValue={initial?.project_name}
             />
             <label htmlFor="environment-name">Environment name</label>
@@ -141,7 +188,8 @@ function CreateEnvironment({
             {error && <ErrorMessage>{error}</ErrorMessage>}
             <div className="settings-actions">
                 <button className="button button-primary" disabled={busy}>
-                    {busy ? <Spinner /> : null} Create environment
+                    {busy ? <Spinner /> : null}{" "}
+                    {initial ? "Create environment" : "Create project"}
                 </button>
                 <button
                     type="button"
@@ -156,7 +204,7 @@ function CreateEnvironment({
     );
 }
 
-function MoveEndpoint({
+export function MoveEndpoint({
     endpoint,
     environments,
     onMoved,
@@ -235,73 +283,134 @@ function MoveEndpoint({
     );
 }
 
-export function EnvironmentSettings({
-    endpoint,
+export function ProjectEnvironmentSettings({
     environments,
-    activeId,
-    onMoved,
+    organizationName,
+    organizations,
+    startCreating,
+    onClose,
     onExpired,
 }: {
-    endpoint?: Endpoint;
     environments: ReturnType<typeof useEnvironments>;
-    activeId: string;
-    onMoved: (endpointId: string, environmentId: string) => void;
+    organizationName?: string;
+    organizations?: Organization[];
+    startCreating: boolean;
+    onClose: () => void;
     onExpired: () => void;
 }) {
-    const [creating, setCreating] = useState(false);
-    const [ready, setReady] = useState(false);
+    const [form, setForm] = useState<{ initial?: Environment } | null>(
+        startCreating ? {} : null,
+    );
+    const [notice, setNotice] = useState("");
+    const managed = organizations && new Set(organizations.map(({ id }) => id));
+    const items = managed
+        ? environments.items.filter(({ organization_id }) =>
+              managed.has(organization_id),
+          )
+        : environments.items;
+    const projects = new Map<string, Environment[]>();
+    for (const item of items) {
+        const project = projects.get(item.project_id);
+        if (project) project.push(item);
+        else projects.set(item.project_id, [item]);
+    }
+
     return (
-        <section className="settings-section">
-            <div className="settings-heading">
-                <h3>Environments</h3>
-                <button
-                    className="button"
-                    type="button"
-                    onClick={() => {
-                        setCreating(true);
-                        setReady(false);
-                    }}
-                    disabled={creating}
-                >
-                    <Plus size={15} aria-hidden="true" /> New environment
-                </button>
-            </div>
-            {creating && (
-                <CreateEnvironment
-                    initial={environments.items.find(
-                        ({ id }) => id === activeId,
-                    )}
-                    onCreated={(environment) => {
-                        environments.add(environment);
-                        setCreating(false);
-                        setReady(true);
-                    }}
-                    onCancel={() => setCreating(false)}
-                    onExpired={onExpired}
-                />
-            )}
-            {ready && (
-                <p className="inline-success" role="status">
-                    Environment ready
-                </p>
-            )}
-            {environments.error && (
-                <ErrorMessage onRetry={environments.refresh}>
-                    {environments.error}
-                </ErrorMessage>
-            )}
-            {endpoint &&
-                (environments.items.length > 0 || environments.data) && (
-                    <MoveEndpoint
-                        key={endpoint.id}
-                        endpoint={endpoint}
-                        environments={environments.items}
-                        onMoved={(environmentId) =>
-                            onMoved(endpoint.id, environmentId)
-                        }
+        <Dialog title="Projects & environments" onClose={onClose}>
+            <div className="dialog-body settings-section organization-dialog-body">
+                {form ? (
+                    <CreateEnvironment
+                        initial={form.initial}
+                        organizationName={organizationName}
+                        organizations={organizations}
+                        items={items}
+                        onCreated={(environment) => {
+                            environments.add(environment);
+                            setNotice(
+                                form.initial
+                                    ? "Environment created"
+                                    : "Project created",
+                            );
+                            setForm(null);
+                        }}
+                        onCancel={() => setForm(null)}
                         onExpired={onExpired}
                     />
+                ) : (
+                    <>
+                        {notice && (
+                            <p className="inline-success" role="status">
+                                <Check size={15} aria-hidden="true" /> {notice}
+                            </p>
+                        )}
+                        {environments.error ? (
+                            <ErrorMessage onRetry={environments.refresh}>
+                                {environments.error}
+                            </ErrorMessage>
+                        ) : environments.loading && !environments.data ? (
+                            <p className="field-hint" role="status">
+                                Loading projects…
+                            </p>
+                        ) : projects.size === 0 ? (
+                            <p className="field-hint">
+                                Create a project with its first environment.
+                            </p>
+                        ) : (
+                            <ul className="project-list">
+                                {Array.from(projects, ([id, entries]) => {
+                                    const [project] = entries;
+                                    return (
+                                        <li key={id}>
+                                            <div className="settings-heading">
+                                                <div>
+                                                    <h3>
+                                                        {project.project_name}
+                                                    </h3>
+                                                    <span className="field-hint">
+                                                        {
+                                                            project.organization_name
+                                                        }
+                                                    </span>
+                                                </div>
+                                                <button
+                                                    className="button"
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setNotice("");
+                                                        setForm({
+                                                            initial: project,
+                                                        });
+                                                    }}
+                                                >
+                                                    Add environment
+                                                </button>
+                                            </div>
+                                            <ul className="project-environments">
+                                                {entries.map(({ id, name }) => (
+                                                    <li key={id}>{name}</li>
+                                                ))}
+                                            </ul>
+                                        </li>
+                                    );
+                                })}
+                            </ul>
+                        )}
+                        <div className="settings-actions">
+                            <button
+                                className="button button-primary"
+                                type="button"
+                                onClick={() => {
+                                    setNotice("");
+                                    setForm({});
+                                }}
+                            >
+                                <Plus size={15} aria-hidden="true" /> New
+                                project
+                            </button>
+                        </div>
+                    </>
                 )}
-        </section>
+            </div>
+        </Dialog>
     );
 }

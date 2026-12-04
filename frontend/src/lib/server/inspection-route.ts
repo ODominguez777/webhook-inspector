@@ -1,6 +1,8 @@
 import "server-only";
 import { uuidPattern } from "@/lib/contracts";
+import { recoveryReasons } from "@/lib/recovery-reasons";
 import { attachment, empty, field, problem, readJson } from "./http";
+import { invitationTokenPattern } from "./invitation";
 
 type InspectionRoute = {
     path: string;
@@ -12,8 +14,19 @@ type InspectionRoute = {
         | "attempts"
         | "replay"
         | "endpoints"
+        | "rotate-key"
         | "environments"
         | "environment"
+        | "installation"
+        | "reissue-initial-invitation"
+        | "recover-organization"
+        | "organizations"
+        | "members"
+        | "audit"
+        | "member-access"
+        | "member-invitations"
+        | "revoke-member-access"
+        | "accept-invitation"
         | "destination";
     id?: string;
 };
@@ -22,9 +35,13 @@ export function inspectionRoute(
     segments: string[],
     method: string,
 ): InspectionRoute | null {
-    const [collection, id, action] = segments;
+    const [collection, id, action, target, operation] = segments;
     const path = `/api/${segments.join("/")}`;
     if (segments.length === 1) {
+        if (collection === "installation" && method === "GET")
+            return { path, resource: "installation" };
+        if (collection === "organizations" && method === "POST")
+            return { path, resource: "organizations" };
         if (collection === "events" && method === "GET")
             return { path, resource: "events" };
         if (method === "GET" || method === "POST") {
@@ -32,7 +49,53 @@ export function inspectionRoute(
                 return { path, resource: collection };
         }
     }
+    if (
+        segments.length === 2 &&
+        collection === "installation" &&
+        id === "reissue-initial-invitation" &&
+        method === "POST"
+    )
+        return { path, resource: "reissue-initial-invitation" };
+    if (
+        segments.length === 2 &&
+        collection === "installation" &&
+        id === "recover-organization" &&
+        method === "POST"
+    )
+        return { path, resource: "recover-organization" };
+    if (
+        segments.length === 2 &&
+        collection === "invitations" &&
+        id === "accept" &&
+        method === "POST"
+    )
+        return { path, resource: "accept-invitation" };
     if (!uuidPattern.test(id)) return null;
+    if (collection === "organizations") {
+        if (segments.length === 3) {
+            if (action === "members" && method === "GET")
+                return { path, resource: "members" };
+            if (action === "audit" && method === "GET")
+                return { path, resource: "audit" };
+            if (action === "invitations" && method === "POST")
+                return { path, resource: "member-invitations" };
+        }
+        if (
+            segments.length === 4 &&
+            action === "members" &&
+            uuidPattern.test(target) &&
+            method === "PUT"
+        )
+            return { path, resource: "member-access" };
+        if (
+            segments.length === 5 &&
+            (action === "members" || action === "invitations") &&
+            uuidPattern.test(target) &&
+            operation === "revoke" &&
+            method === "POST"
+        )
+            return { path, resource: "revoke-member-access" };
+    }
     if (collection === "events") {
         if (segments.length === 2 && method === "GET")
             return { path, resource: "event", id };
@@ -56,6 +119,8 @@ export function inspectionRoute(
             return { path, resource: "destination", id };
         if (action === "environment" && method === "PUT")
             return { path, resource: "environment", id };
+        if (action === "rotate-key" && method === "POST")
+            return { path, resource: "rotate-key", id };
     }
     return null;
 }
@@ -64,8 +129,86 @@ export async function mutationBody(
     request: Request,
     route: InspectionRoute,
 ): Promise<Record<string, unknown> | undefined> {
-    if (request.method === "GET") return;
+    if (request.method === "GET" || route.resource === "revoke-member-access")
+        return;
     const data = await readJson(request);
+    if (route.resource === "rotate-key") {
+        const key = field(data, "current_key");
+        if (typeof key === "string" && key.length > 0 && key.length <= 1024)
+            return { current_key: key };
+    }
+    const sendEmail = field(data, "send_email") === true;
+    if (
+        route.resource === "member-invitations" ||
+        route.resource === "member-access"
+    ) {
+        const role = field(data, "role");
+        const environmentIds = field(data, "environment_ids");
+        if (
+            (role === "administrator" ||
+                role === "maintainer" ||
+                role === "developer") &&
+            Array.isArray(environmentIds) &&
+            environmentIds.length <= 50 &&
+            (role === "administrator"
+                ? environmentIds.length === 0
+                : environmentIds.length > 0) &&
+            environmentIds.every(
+                (id) => typeof id === "string" && uuidPattern.test(id),
+            )
+        ) {
+            const access = { role, environment_ids: environmentIds };
+            if (route.resource === "member-access") return access;
+            const email = field(data, "email");
+            if (typeof email === "string" && email.trim())
+                return {
+                    ...access,
+                    email: email.trim(),
+                    ...(sendEmail && { send_email: true }),
+                };
+        }
+    }
+    if (
+        route.resource === "organizations" ||
+        route.resource === "reissue-initial-invitation" ||
+        route.resource === "recover-organization"
+    ) {
+        const name = field(data, "name");
+        const email = field(data, "email");
+        if (
+            typeof name === "string" &&
+            name.trim() &&
+            typeof email === "string" &&
+            email.trim()
+        ) {
+            if (route.resource === "recover-organization") {
+                const reason = field(data, "reason");
+                if (
+                    typeof reason !== "string" ||
+                    !Object.hasOwn(recoveryReasons, reason) ||
+                    field(data, "representative_authorized") !== true
+                )
+                    throw new Error("Invalid recovery request");
+                return {
+                    name: name.trim(),
+                    email: email.trim(),
+                    reason,
+                    representative_authorized: true,
+                };
+            }
+            return {
+                name: name.trim(),
+                email: email.trim(),
+                ...(route.resource === "organizations" &&
+                    sendEmail && { send_email: true }),
+            };
+        }
+    }
+    if (route.resource === "accept-invitation") {
+        const token = field(data, "token");
+        if (typeof token === "string" && invitationTokenPattern.test(token))
+            return { token };
+    }
     if (route.resource === "replay") {
         const key = field(data, "replay_key");
         if (typeof key === "string" && uuidPattern.test(key))
@@ -130,8 +273,12 @@ const backendErrors: Record<number, string> = {
     429: "Too many requests. Try again shortly.",
 };
 
+const eventCursorPattern = /^[A-Za-z0-9_-]{1,192}$/;
+const timestampPattern =
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
 export async function proxyInspection(
-    request: Request,
+    request: Pick<Request, "method" | "url">,
     route: InspectionRoute,
     data?: Record<string, unknown>,
     accessToken?: string,
@@ -166,6 +313,37 @@ export async function proxyInspection(
                     url.searchParams.set("environment_id", environmentId);
                 }
             }
+            if (route.resource === "events") {
+                for (const [key, label] of [
+                    ["organization_id", "organization"],
+                    ["project_id", "project"],
+                ]) {
+                    const value = params.get(key);
+                    if (value === null) continue;
+                    if (!uuidPattern.test(value))
+                        return problem(400, `This ${label} is invalid.`);
+                    url.searchParams.set(key, value);
+                }
+                const endpoint = params.get("endpoint_id");
+                if (endpoint !== null) {
+                    if (!uuidPattern.test(endpoint))
+                        return problem(400, "This endpoint is invalid.");
+                    url.searchParams.set("endpoint_id", endpoint);
+                }
+                const before = params.get("before");
+                if (before !== null) {
+                    if (!eventCursorPattern.test(before))
+                        return problem(400, "This page cursor is invalid.");
+                    url.searchParams.set("before", before);
+                }
+                for (const key of ["received_from", "received_before"]) {
+                    const value = params.get(key);
+                    if (value === null) continue;
+                    if (!timestampPattern.test(value))
+                        return problem(400, "This date filter is invalid.");
+                    url.searchParams.set(key, value);
+                }
+            }
         }
         const upstream = await fetch(url, {
             method: request.method,
@@ -182,7 +360,44 @@ export async function proxyInspection(
         });
         if (!upstream.ok) {
             await upstream.body?.cancel();
-            const message = backendErrors[upstream.status];
+            if (route.resource === "rotate-key" && upstream.status === 404) {
+                return problem(
+                    404,
+                    "This URL could not be replaced. Refresh endpoint settings to see the current URL.",
+                );
+            }
+            if (
+                route.resource === "recover-organization" &&
+                upstream.status === 404
+            ) {
+                return problem(
+                    404,
+                    "Recovery is available only for an existing organization without an administrator.",
+                );
+            }
+            if (
+                route.resource === "reissue-initial-invitation" &&
+                upstream.status === 404
+            ) {
+                return problem(
+                    404,
+                    "No first-administrator invitation can be reissued for this organization.",
+                );
+            }
+            const message =
+                route.resource === "member-invitations" &&
+                upstream.status === 409
+                    ? "This address already has a pending invitation. Revoke that link before creating another."
+                    : route.resource === "organizations" &&
+                        upstream.status === 409
+                      ? "An organization with that name already exists."
+                      : route.resource === "accept-invitation" &&
+                          upstream.status === 409
+                        ? "You already accepted this invitation."
+                        : route.resource === "accept-invitation" &&
+                            upstream.status === 404
+                          ? "This invitation is unavailable. Use the GitHub account it was sent to, or ask for a new link."
+                          : backendErrors[upstream.status];
             return message
                 ? problem(upstream.status, message)
                 : problem(

@@ -1,0 +1,26 @@
+.layout:global(.github-access-layout) {
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 520px;
+}
+
+.form:global(.github-access-form) input:not([type="hidden"]) {
+    width: 100%;
+    font: inherit;
+    letter-spacing: normal;
+}
+
+.form input + label,
+.form button {
+    margin-block-start: 6px;
+}
+
+.intro {
+    overflow-wrap: anywhere;
+}
+
+.back {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    margin-block-start: 12px;
+}

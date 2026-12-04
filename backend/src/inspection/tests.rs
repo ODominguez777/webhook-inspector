@@ -19,6 +19,8 @@ use super::*;
 const EVENT_ID: &str = "00000000-0000-0000-0000-000000000001";
 const ENDPOINT_ID: &str = "00000000-0000-0000-0000-000000000002";
 const ENVIRONMENT_ID: &str = "00000000-0000-4000-8000-000000000003";
+const ORGANIZATION_ID: &str = "00000000-0000-4000-8000-000000000007";
+const PROJECT_ID: &str = "00000000-0000-4000-8000-000000000008";
 const COMPRESSED_ID: &str = "00000000-0000-0000-0000-000000000003";
 const EMPTY_ID: &str = "00000000-0000-0000-0000-000000000004";
 const BINARY_ID: &str = "00000000-0000-0000-0000-000000000005";
@@ -29,13 +31,40 @@ const INGEST_KEY: &str = "fixture-ingest-key";
 struct TestStore(Arc<AtomicUsize>);
 
 impl InspectionStore for TestStore {
-    async fn list_recent(
+    async fn rotate_endpoint_key(
         &self,
-        _: Option<Uuid>,
+        _id: Uuid,
+        _current_key: &str,
+    ) -> Result<Option<WebhookEndpoint>, InspectionStoreError> {
+        Ok(None)
+    }
+
+    async fn list_events(
+        &self,
+        filter: EventHistoryFilter,
         limit: i64,
     ) -> Result<Vec<EventSummary>, InspectionStoreError> {
-        assert_eq!(limit, 50);
+        assert_eq!(limit, 51);
         self.0.fetch_add(1, Ordering::Relaxed);
+        if let Some(environment_id) = filter.environment_id {
+            assert_eq!(environment_id.to_string(), ENVIRONMENT_ID);
+            assert_eq!(filter.organization_id.unwrap().to_string(), ORGANIZATION_ID);
+            assert_eq!(filter.project_id.unwrap().to_string(), PROJECT_ID);
+            assert_eq!(filter.endpoint_id.unwrap().to_string(), ENDPOINT_ID);
+            assert_eq!(filter.received_from, Some(OffsetDateTime::UNIX_EPOCH));
+            assert_eq!(filter.received_before.unwrap().unix_timestamp(), 86_400);
+            return Ok((1..=51)
+                .rev()
+                .filter(|id| {
+                    filter.before.is_none_or(|cursor| {
+                        assert_eq!(cursor.received_at, OffsetDateTime::UNIX_EPOCH);
+                        Uuid::from_u128(*id) < cursor.id
+                    })
+                })
+                .take(limit as usize)
+                .map(|id| summary(id, None))
+                .collect());
+        }
         Ok(vec![
             summary(4, None),
             summary(1, Some(DeliveryState::Sending)),
@@ -207,9 +236,57 @@ async fn authenticated_list_exposes_only_event_summaries() {
                     "request_path": "/webhooks/[redacted]",
                     "delivery_state": "sending",
                 }
-            ]
+            ],
+            "next_before": null
         })
     );
+}
+
+#[tokio::test]
+async fn event_history_uses_a_cursor_to_page_across_identical_capture_times() {
+    let path = format!(
+        "/api/events?organization_id={ORGANIZATION_ID}&project_id={PROJECT_ID}&environment_id={ENVIRONMENT_ID}&endpoint_id={ENDPOINT_ID}&received_from=1970-01-01T00:00:00Z&received_before=1970-01-02T00:00:00Z"
+    );
+    let first = response_json(request("GET", path.clone(), String::new(), true).await).await;
+    let events = first["events"].as_array().unwrap();
+    assert_eq!(events.len(), 50);
+    assert_eq!(events[0]["id"], Uuid::from_u128(51).to_string());
+    assert_eq!(events[49]["id"], Uuid::from_u128(2).to_string());
+
+    let cursor = first["next_before"].as_str().unwrap();
+    let next = response_json(
+        request(
+            "GET",
+            format!("{path}&before={cursor}"),
+            String::new(),
+            true,
+        )
+        .await,
+    )
+    .await;
+    let events = next["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"], EVENT_ID);
+    assert!(next["next_before"].is_null());
+}
+
+#[tokio::test]
+async fn event_history_rejects_invalid_filters_and_cursors() {
+    for query in [
+        "organization_id=not-a-uuid",
+        "project_id=not-a-uuid",
+        "endpoint_id=not-a-uuid",
+        "received_from=2026-12-02",
+        "received_before=2026-12-02T25:00:00Z",
+        "received_from=2026-12-03T00:00:00Z&received_before=2026-12-02T00:00:00Z",
+        "received_from=2026-12-02T00:00:00Z&received_before=2026-12-02T00:00:00Z",
+        "received_before=9999-12-31T23:59:59.999999999Z",
+        "before=not-a-cursor",
+        "before=",
+    ] {
+        let response = request("GET", format!("/api/events?{query}"), String::new(), true).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+    }
 }
 
 #[tokio::test]
@@ -248,7 +325,7 @@ async fn request(method: &str, uri: String, body: String, authenticate: bool) ->
 
 async fn response_json(response: Response) -> Value {
     assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
-    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body = to_bytes(response.into_body(), 65536).await.unwrap();
     serde_json::from_slice(&body).unwrap()
 }
 

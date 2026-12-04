@@ -9,7 +9,7 @@ import { Dialog } from "./dialog";
 import {
     environmentLabel,
     EnvironmentOptions,
-    EnvironmentSettings,
+    MoveEndpoint,
     type useEnvironments,
 } from "./environments";
 import { ErrorMessage, Skeleton, Spinner } from "./primitives";
@@ -158,11 +158,20 @@ function EndpointDetails({
         `/api/endpoints/${endpoint.id}/destination`,
         { onExpired },
     );
-    const url = endpoint.ingest_key
-        ? webhookUrl(webhookBase, endpoint.ingest_key)
-        : "";
+    const [rotation, setRotation] = useState<{
+        previous: string;
+        current: string;
+    }>();
+    const key =
+        rotation?.previous === endpoint.ingest_key
+            ? rotation.current
+            : endpoint.ingest_key;
+    const url = key ? webhookUrl(webhookBase, key) : "";
     const [copied, setCopied] = useState(false);
     const [copyNote, setCopyNote] = useState("");
+    const [confirmRotation, setConfirmRotation] = useState(false);
+    const [rotating, setRotating] = useState(false);
+    const [rotationError, setRotationError] = useState("");
     const urlField = useRef<HTMLInputElement>(null);
 
     async function copy() {
@@ -174,6 +183,32 @@ function EndpointDetails({
             urlField.current?.focus();
             urlField.current?.select();
             setCopyNote("Webhook URL selected. Press your copy shortcut.");
+        }
+    }
+
+    async function rotate() {
+        setRotating(true);
+        setRotationError("");
+        try {
+            const updated = await request<Endpoint>(
+                `/api/endpoints/${endpoint.id}/rotate-key`,
+                {
+                    method: "POST",
+                    data: { current_key: key },
+                },
+            );
+            setRotation({ previous: key, current: updated.ingest_key });
+            setCopied(false);
+            setCopyNote(
+                "Webhook URL replaced. Update your webhook provider with the new URL.",
+            );
+            setConfirmRotation(false);
+            onSaved();
+        } catch (error) {
+            if (error instanceof ApiError && error.status === 401) onExpired();
+            setRotationError(errorMessage(error));
+        } finally {
+            setRotating(false);
         }
     }
 
@@ -224,6 +259,54 @@ function EndpointDetails({
                     </p>
                 )}
             </section>
+            {url && (
+                <section
+                    className="settings-section"
+                    aria-label="Webhook URL rotation"
+                >
+                    {confirmRotation ? (
+                        <>
+                            <p className="field-hint">
+                                The current URL will stop accepting webhooks
+                                immediately. Update your provider with the
+                                replacement URL.
+                            </p>
+                            {rotationError && (
+                                <ErrorMessage>{rotationError}</ErrorMessage>
+                            )}
+                            <div className="settings-actions">
+                                <button
+                                    type="button"
+                                    className="button"
+                                    disabled={rotating}
+                                    onClick={() => setConfirmRotation(false)}
+                                >
+                                    Cancel
+                                </button>
+                                <button
+                                    type="button"
+                                    className="button button-primary"
+                                    disabled={rotating}
+                                    onClick={rotate}
+                                >
+                                    {rotating && <Spinner />} Replace URL
+                                </button>
+                            </div>
+                        </>
+                    ) : (
+                        <button
+                            type="button"
+                            className="button"
+                            onClick={() => {
+                                setRotationError("");
+                                setConfirmRotation(true);
+                            }}
+                        >
+                            Replace webhook URL
+                        </button>
+                    )}
+                </section>
+            )}
             {destination.error && (
                 <ErrorMessage onRetry={destination.refresh}>
                     {destination.error}
@@ -245,6 +328,7 @@ function EndpointDetails({
 
 export function Settings({
     endpointId,
+    endpointScope,
     environments,
     environmentId,
     webhookBase,
@@ -253,6 +337,7 @@ export function Settings({
     onExpired,
 }: {
     endpointId?: string;
+    endpointScope?: string;
     environments: ReturnType<typeof useEnvironments>;
     environmentId: string;
     webhookBase: string;
@@ -260,7 +345,12 @@ export function Settings({
     onClose: () => void;
     onExpired: () => void;
 }) {
-    const endpoints = useResource<{ endpoints: Endpoint[] }>("/api/endpoints", {
+    const endpointQuery = new URLSearchParams();
+    if (endpointScope) endpointQuery.set("environment_id", endpointScope);
+    const endpointsPath = endpointScope
+        ? `/api/endpoints?${endpointQuery}`
+        : "/api/endpoints";
+    const endpoints = useResource<{ endpoints: Endpoint[] }>(endpointsPath, {
         onExpired,
     });
     const [selection, setSelection] = useState(endpointId ?? "");
@@ -306,8 +396,9 @@ export function Settings({
         setLoadingMore(true);
         setMoreError("");
         try {
+            endpointQuery.set("after", cursor);
             const { endpoints } = await request<{ endpoints: Endpoint[] }>(
-                `/api/endpoints?after=${cursor}`,
+                `/api/endpoints?${endpointQuery}`,
             );
             setLater((items) => [...(items ?? []), ...endpoints]);
             setAfter(
@@ -496,19 +587,33 @@ export function Settings({
                             )}
                         </div>
                     )}
-                    <EnvironmentSettings
-                        endpoint={selected}
-                        environments={environments}
-                        activeId={environmentId}
-                        onMoved={(id, scope) => {
-                            setMoved((items) => ({ ...items, [id]: scope }));
-                            onChanged();
-                        }}
-                        onExpired={onExpired}
-                    />
+                    {environments.error && (
+                        <ErrorMessage onRetry={environments.refresh}>
+                            {environments.error}
+                        </ErrorMessage>
+                    )}
+                    {selected &&
+                        (environments.items.length > 0 ||
+                            environments.data) && (
+                            <section className="settings-section">
+                                <MoveEndpoint
+                                    key={selected.id}
+                                    endpoint={selected}
+                                    environments={environments.items}
+                                    onMoved={(scope) => {
+                                        setMoved((items) => ({
+                                            ...items,
+                                            [selected.id]: scope,
+                                        }));
+                                        onChanged();
+                                    }}
+                                    onExpired={onExpired}
+                                />
+                            </section>
+                        )}
                 </div>
                 <div className="endpoint-settings-details">
-                    {loadingEndpoints && (
+                    {endpointId && loadingEndpoints && (
                         <>
                             <section className="settings-section settings-capture-url">
                                 <h3>Webhook URL</h3>
@@ -519,6 +624,15 @@ export function Settings({
                             </section>
                             <ForwardingLoading announce={false} />
                         </>
+                    )}
+                    {endpoints.data && all.length === 0 && (
+                        <div className="content-empty">
+                            <h3>No capture endpoints yet</h3>
+                            <p>
+                                Add an endpoint to get its webhook URL and
+                                configure forwarding.
+                            </p>
+                        </div>
                     )}
                     {selected && (
                         <EndpointDetails

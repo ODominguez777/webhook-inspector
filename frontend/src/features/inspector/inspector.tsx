@@ -2,11 +2,14 @@
 
 import {
     Beaker,
+    Building2,
     ChevronRight,
     Inbox,
     LogOut,
     RefreshCw,
     Settings2,
+    UserRound,
+    Users,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -17,11 +20,20 @@ import {
     useRef,
     useState,
 } from "react";
-import { eventUrl, type EventSummary, uuidPattern } from "@/lib/contracts";
+import { type Endpoint, eventUrl, uuidPattern } from "@/lib/contracts";
 import { errorMessage, request } from "./api";
+import { CreateOrganization } from "./create-organization";
 import { useResource } from "./data";
 import { Detail } from "./detail";
-import { EnvironmentOptions, useEnvironments } from "./environments";
+import { EnvironmentFilter } from "./environment-filter";
+import { ProjectEnvironmentSettings, useEnvironments } from "./environments";
+import {
+    emptyHistoryFilters,
+    EventHistoryFilters,
+    filterHistoryEnvironments,
+    useEventHistory,
+} from "./event-history";
+import { OrganizationMembers } from "./members";
 import {
     Brand,
     Empty,
@@ -54,22 +66,85 @@ function useEventPath() {
 
 export function Inspector({
     demo,
+    individual,
+    invitationEmailEnabled,
+    canSetUpEmailLogin,
     webhookBase,
 }: {
     demo: boolean;
+    individual: boolean;
+    invitationEmailEnabled: boolean;
+    canSetUpEmailLogin: boolean;
     webhookBase: string;
 }) {
     const { path, eventId, follow } = useEventPath();
     const expire = useCallback(() => window.location.replace(path), [path]);
+    const installation = useResource<{
+        can_create_organization: boolean;
+        organizations: {
+            id: string;
+            name: string;
+            can_manage_projects: boolean;
+        }[];
+    }>(individual ? "/api/installation" : "", { onExpired: expire });
     const environments = useEnvironments(demo, expire);
     const [environmentId, setEnvironmentId] = useState("");
-    const events = useResource<{ events: EventSummary[] }>(
-        environmentId
-            ? `/api/events?environment_id=${encodeURIComponent(environmentId)}`
-            : "/api/events",
-        { interval: 4500, onExpired: expire },
+    const [historyFilters, setHistoryFilters] = useState(emptyHistoryFilters);
+    const [eventPageDepth, setEventPageDepth] = useState(1);
+    const hasHistoryFilters = Object.values(historyFilters).some(Boolean);
+    const organizations = installation.data?.organizations ?? [];
+    const manageableOrganizations = organizations.filter(
+        ({ can_manage_projects }) => can_manage_projects,
     );
-    const [settings, setSettings] = useState<{ id?: string } | null>(null);
+    const canManageProjects =
+        !demo && (!individual || manageableOrganizations.length > 0);
+    const historyEnvironments = filterHistoryEnvironments(
+        environments.items,
+        historyFilters,
+    );
+    const activeOrganization =
+        historyEnvironments.find(({ id }) => id === environmentId)
+            ?.organization_name ??
+        organizations.find(({ id }) => id === historyFilters.organizationId)
+            ?.name ??
+        (historyFilters.organizationId || historyFilters.projectId
+            ? historyEnvironments[0]?.organization_name
+            : undefined) ??
+        (organizations.length === 1 ? organizations[0].name : undefined);
+    const projectOrganization = individual
+        ? (manageableOrganizations.find(
+              ({ name }) => name === activeOrganization,
+          )?.name ??
+          (manageableOrganizations.length === 1
+              ? manageableOrganizations[0].name
+              : undefined))
+        : activeOrganization;
+    const needsFirstProject =
+        canManageProjects &&
+        Boolean(environments.data) &&
+        environments.items.length === 0;
+    const projectsAction = needsFirstProject
+        ? "Create your first project"
+        : "Projects & environments";
+    const loadingProjectSetup =
+        individual &&
+        (installation.loading ||
+            (canManageProjects && environments.loading && !environments.data));
+    const events = useEventHistory(
+        environmentId,
+        historyFilters,
+        eventPageDepth,
+        expire,
+    );
+    const [settings, setSettings] = useState<{
+        id?: string;
+        scope?: string;
+    } | null>(null);
+    const [projectsDialog, setProjectsDialog] = useState<{
+        startCreating: boolean;
+    } | null>(null);
+    const [creatingOrganization, setCreatingOrganization] = useState(false);
+    const [managingMembers, setManagingMembers] = useState(false);
     const [configRevision, setConfigRevision] = useState(0);
     const [loggingOut, setLoggingOut] = useState(false);
     const [logoutError, setLogoutError] = useState("");
@@ -77,10 +152,56 @@ export function Inspector({
     const summaryList = events.data?.events ?? [];
     const selected = eventId ?? summaryList[0]?.id;
     const summary = summaryList.find(({ id }) => id === selected);
+    const canSetUpCapture =
+        !demo &&
+        !hasHistoryFilters &&
+        !loadingProjectSetup &&
+        !needsFirstProject;
+    const captureEndpoints = useResource<{ endpoints: Endpoint[] }>(
+        canSetUpCapture && events.data && !selected && !events.error
+            ? environmentId
+                ? `/api/endpoints?environment_id=${encodeURIComponent(environmentId)}`
+                : "/api/endpoints"
+            : "",
+        { revision: configRevision, onExpired: expire },
+    );
+    const firstEndpoint = captureEndpoints.data?.endpoints[0];
+    const captureHint = loadingProjectSetup
+        ? "Checking your project setup…"
+        : needsFirstProject
+          ? "Create a project and its first environment before adding a capture endpoint."
+          : firstEndpoint
+            ? "Send a webhook to your capture URL. It will appear here automatically."
+            : captureEndpoints.data
+              ? "Create a capture endpoint to get the URL for your first webhook."
+              : "Captured webhooks will appear here automatically.";
+    const captureAction = canSetUpCapture && (
+        <button
+            type="button"
+            className="button button-primary"
+            onClick={() =>
+                openSettings(
+                    firstEndpoint?.id,
+                    firstEndpoint ? environmentId : undefined,
+                )
+            }
+        >
+            {firstEndpoint
+                ? "View webhook URL"
+                : captureEndpoints.data
+                  ? "Set up an endpoint"
+                  : "Open endpoint settings"}
+        </button>
+    );
 
-    function openSettings(id?: string) {
+    function openSettings(id?: string, scope?: string) {
         if (environments.data) environments.refresh();
-        setSettings({ id });
+        setSettings({ id, scope });
+    }
+
+    function resetEventPage() {
+        setEventPageDepth(1);
+        if (eventId) window.history.replaceState(null, "", "/");
     }
 
     async function signOut() {
@@ -136,6 +257,32 @@ export function Inspector({
                         </span>
                     ) : (
                         <>
+                            {canSetUpEmailLogin && (
+                                <Link
+                                    href="/auth/email"
+                                    prefetch={false}
+                                    className="button header-button"
+                                    aria-label="Set up email login"
+                                    title="Set up email login"
+                                >
+                                    <UserRound size={16} aria-hidden="true" />
+                                    <span>Email login</span>
+                                </Link>
+                            )}
+                            {installation.data?.can_create_organization && (
+                                <button
+                                    type="button"
+                                    className="button header-button"
+                                    aria-label="New organization"
+                                    title="New organization"
+                                    onClick={() =>
+                                        setCreatingOrganization(true)
+                                    }
+                                >
+                                    <Building2 size={16} aria-hidden="true" />{" "}
+                                    <span>New organization</span>
+                                </button>
+                            )}
                             <button
                                 type="button"
                                 className="button header-button"
@@ -162,6 +309,62 @@ export function Inspector({
                     )}
                 </div>
             </header>
+            {((individual && installation.data) || canManageProjects) && (
+                <div className="organization-context">
+                    {individual && (
+                        <div className="organization-context-label">
+                            <span>Organization</span>
+                            <strong>
+                                {activeOrganization ??
+                                    (organizations.length
+                                        ? "All organizations"
+                                        : "No organization assigned")}
+                            </strong>
+                        </div>
+                    )}
+                    {canManageProjects && (
+                        <div className="organization-actions">
+                            <button
+                                className={
+                                    needsFirstProject
+                                        ? "button button-primary"
+                                        : "button"
+                                }
+                                type="button"
+                                aria-label={projectsAction}
+                                onClick={() =>
+                                    setProjectsDialog({
+                                        startCreating: needsFirstProject,
+                                    })
+                                }
+                            >
+                                <span className="organization-action-full">
+                                    {projectsAction}
+                                </span>
+                                <span className="organization-action-short">
+                                    {needsFirstProject
+                                        ? "First project"
+                                        : "Projects"}
+                                </span>
+                            </button>
+                            {individual &&
+                                manageableOrganizations.length > 0 && (
+                                    <button
+                                        className="button"
+                                        type="button"
+                                        onClick={() => {
+                                            environments.refresh();
+                                            setManagingMembers(true);
+                                        }}
+                                    >
+                                        <Users size={16} aria-hidden="true" />{" "}
+                                        Members
+                                    </button>
+                                )}
+                        </div>
+                    )}
+                </div>
+            )}
             {demo && (
                 <div className="demo-notice">
                     <Beaker size={15} aria-hidden="true" />
@@ -187,7 +390,7 @@ export function Inspector({
                             <h2 id="event-list-heading">Event log</h2>
                             <p>
                                 {events.data
-                                    ? `${summaryList.length} recent ${summaryList.length === 1 ? "request" : "requests"}`
+                                    ? `${summaryList.length} ${eventPageDepth === 1 && !hasHistoryFilters ? "recent " : ""}${summaryList.length === 1 ? "request" : "requests"}`
                                     : "Recent requests"}
                             </p>
                         </div>
@@ -203,33 +406,55 @@ export function Inspector({
                     </div>
                     {!demo && (
                         <div className="environment-filter">
-                            <label htmlFor="event-environment">
-                                Filter by environment
-                            </label>
-                            <select
-                                id="event-environment"
+                            <EnvironmentFilter
+                                environments={historyEnvironments}
+                                loading={environments.loading}
                                 value={environmentId}
-                                disabled={environments.items.length === 0}
-                                onChange={(event) => {
-                                    setEnvironmentId(event.target.value);
-                                    if (eventId)
-                                        window.history.replaceState(
-                                            null,
-                                            "",
-                                            "/",
-                                        );
+                                onChange={(id) => {
+                                    setEnvironmentId(id);
+                                    setHistoryFilters({
+                                        ...historyFilters,
+                                        endpointId: "",
+                                    });
+                                    resetEventPage();
                                 }}
-                            >
-                                <option value="">
-                                    {environments.loading &&
-                                    environments.items.length === 0
-                                        ? "Loading environments…"
-                                        : "All environments"}
-                                </option>
-                                <EnvironmentOptions
-                                    environments={environments.items}
-                                />
-                            </select>
+                            />
+                            <EventHistoryFilters
+                                key={environmentId}
+                                environmentId={environmentId}
+                                environments={environments.items}
+                                organizations={organizations}
+                                revision={configRevision}
+                                filters={historyFilters}
+                                onApply={(filters) => {
+                                    if (
+                                        filters.organizationId ===
+                                            historyFilters.organizationId &&
+                                        filters.projectId ===
+                                            historyFilters.projectId &&
+                                        filters.endpointId ===
+                                            historyFilters.endpointId &&
+                                        filters.from === historyFilters.from &&
+                                        filters.through ===
+                                            historyFilters.through
+                                    )
+                                        return;
+                                    if (
+                                        environmentId &&
+                                        (filters.organizationId ||
+                                            filters.projectId) &&
+                                        !filterHistoryEnvironments(
+                                            environments.items,
+                                            filters,
+                                        ).some(({ id }) => id === environmentId)
+                                    ) {
+                                        setEnvironmentId("");
+                                    }
+                                    setHistoryFilters(filters);
+                                    resetEventPage();
+                                }}
+                                onExpired={expire}
+                            />
                             {environments.error && (
                                 <ErrorMessage onRetry={environments.refresh}>
                                     {environments.error}
@@ -237,10 +462,12 @@ export function Inspector({
                             )}
                         </div>
                     )}
-                    <div className="rail-divider">
-                        <span>Incoming requests</span>
-                        <span>UTC</span>
-                    </div>
+                    {(!events.data || summaryList.length > 0) && (
+                        <div className="rail-divider">
+                            <span>Incoming requests</span>
+                            <span>UTC</span>
+                        </div>
+                    )}
                     {events.error && (
                         <div className="rail-notice">
                             <ErrorMessage onRetry={events.refresh}>
@@ -310,15 +537,43 @@ export function Inspector({
                             </nav>
                         ) : (
                             <div className="rail-empty">
-                                {environmentId
-                                    ? "No requests captured in this environment."
-                                    : "No requests captured yet."}
+                                <p>
+                                    {hasHistoryFilters
+                                        ? "No requests match these filters."
+                                        : environmentId
+                                          ? "No requests captured in this environment."
+                                          : "No requests captured yet."}
+                                </p>
+                                {!demo && !hasHistoryFilters && (
+                                    <div className="rail-empty-setup">
+                                        <p>{captureHint}</p>
+                                        {captureAction}
+                                    </div>
+                                )}
                             </div>
                         )
                     ) : (
                         !events.error && (
                             <Skeleton label="Loading events" rows={5} />
                         )
+                    )}
+                    {events.data?.next_before && (
+                        <div className="event-list-pagination">
+                            <button
+                                type="button"
+                                className="button"
+                                disabled={
+                                    events.loading || Boolean(events.error)
+                                }
+                                onClick={() =>
+                                    setEventPageDepth((depth) => depth + 1)
+                                }
+                            >
+                                {events.loading
+                                    ? "Loading events…"
+                                    : "Load older events"}
+                            </button>
+                        </div>
                     )}
                     <div className="rail-footer">
                         <span
@@ -351,25 +606,16 @@ export function Inspector({
                         />
                     ) : events.data ? (
                         <Empty
-                            title="No events captured"
-                            action={
-                                !demo && (
-                                    <button
-                                        className="button button-primary"
-                                        onClick={() => openSettings()}
-                                    >
-                                        <Settings2
-                                            size={16}
-                                            aria-hidden="true"
-                                        />{" "}
-                                        Set up an endpoint
-                                    </button>
-                                )
+                            title={
+                                hasHistoryFilters
+                                    ? "No matching events"
+                                    : "No events captured"
                             }
+                            action={captureAction}
                         >
-                            {environmentId
-                                ? "Requests captured by endpoints in this environment will appear here."
-                                : "Create an endpoint and send your first webhook. New requests will appear here."}
+                            {hasHistoryFilters
+                                ? "Adjust the history filters to see more events."
+                                : captureHint}
                         </Empty>
                     ) : events.error ? (
                         <Empty
@@ -397,6 +643,7 @@ export function Inspector({
             {settings && !demo && (
                 <Settings
                     endpointId={settings.id}
+                    endpointScope={settings.scope}
                     environments={environments}
                     environmentId={environmentId}
                     webhookBase={webhookBase}
@@ -405,6 +652,39 @@ export function Inspector({
                         events.refresh();
                     }}
                     onClose={() => setSettings(null)}
+                    onExpired={expire}
+                />
+            )}
+            {projectsDialog && canManageProjects && (
+                <ProjectEnvironmentSettings
+                    environments={environments}
+                    organizationName={projectOrganization}
+                    organizations={
+                        individual ? manageableOrganizations : undefined
+                    }
+                    startCreating={projectsDialog.startCreating}
+                    onClose={() => setProjectsDialog(null)}
+                    onExpired={expire}
+                />
+            )}
+            {creatingOrganization && (
+                <CreateOrganization
+                    invitationEmailEnabled={invitationEmailEnabled}
+                    onClose={() => setCreatingOrganization(false)}
+                    onExpired={expire}
+                />
+            )}
+            {managingMembers && manageableOrganizations.length > 0 && (
+                <OrganizationMembers
+                    invitationEmailEnabled={invitationEmailEnabled}
+                    organizations={manageableOrganizations}
+                    initialOrganizationId={
+                        manageableOrganizations.find(
+                            ({ name }) => name === activeOrganization,
+                        )?.id ?? manageableOrganizations[0].id
+                    }
+                    environments={environments.items}
+                    onClose={() => setManagingMembers(false)}
                     onExpired={expire}
                 />
             )}

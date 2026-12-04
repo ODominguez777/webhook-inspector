@@ -22,7 +22,53 @@ For a deployed operator instance, configure host or container egress rules as a 
 
 The worker uses an eight-second delivery deadline and a 30-second lease. A timeout after sending may have started, a dropped connection, or an expired claim becomes `Unknown`. An operator can replay that attempt and should account for duplicate downstream side effects.
 
-The application keeps captured events and delivery attempts until an operator removes them. Plan database storage and backups accordingly. Take a backup and remove only the intended records in a PostgreSQL transaction, accounting for delivery history and foreign keys.
+The application keeps captured events and delivery attempts until an operator removes them. Agree on a cutoff with the organization before scheduling any cleanup. Capture keys, endpoint records, and destinations remain in place. Audit retention is a separate policy.
+
+#### Rehearse organization-scoped deletion
+
+Use a restored database with synthetic data to rehearse. For an approved real cleanup, back up the database first and stop Axum on the installation for the duration of this transaction so capture, replay and delivery are paused. Connect using the PostgreSQL administrator role. Open `psql`, enable `ON_ERROR_STOP`, then set `retention_org` to the reviewed organization UUID and `retention_cutoff` to the approved timestamp including its time zone.
+
+```sql
+BEGIN;
+CREATE TEMP TABLE retention_candidates ON COMMIT DROP AS
+SELECT event.id
+FROM webhook_events AS event
+JOIN webhook_endpoints AS endpoint ON endpoint.id = event.endpoint_id
+JOIN webhook_environments AS environment ON environment.id = endpoint.environment_id
+JOIN webhook_projects AS project ON project.id = environment.project_id
+WHERE project.organization_id = :'retention_org'::uuid
+  AND event.received_at < :'retention_cutoff'::timestamptz
+  AND NOT endpoint.review_pending
+  AND NOT EXISTS (
+      SELECT 1 FROM webhook_delivery_attempts AS attempt
+      WHERE attempt.event_id = event.id AND attempt.state IN ('queued', 'sending')
+  );
+SELECT count(*) AS events_to_delete FROM retention_candidates;
+SELECT count(*) AS attempts_to_delete FROM webhook_delivery_attempts
+WHERE event_id IN (SELECT id FROM retention_candidates);
+```
+
+Review both counts before running the deletes. Use `ROLLBACK;` for the rehearsal or if the counts are unexpected.
+
+```sql
+DELETE FROM webhook_delivery_attempts
+WHERE event_id IN (SELECT id FROM retention_candidates);
+DELETE FROM webhook_events
+WHERE id IN (SELECT id FROM retention_candidates);
+```
+
+On an approved cleanup, verify the affected row counts before running `COMMIT;`. Restart Axum and check that an existing endpoint can still capture new events. This procedure leaves endpoints pending review and events with queued or sending attempts available for later review.
+
+### Verify a PostgreSQL backup
+
+Create a custom-format backup using the database's backup role and normal secret configuration. Set `PGDATABASE` to the source database name for the first command. For the restore, use a separate, empty database with the deployment's normal database roles already provisioned. Use the same PostgreSQL major version for the rehearsal.
+
+```sh
+pg_dump --format=custom --file=inspector.dump
+pg_restore --exit-on-error --dbname=inspector_restore_test inspector.dump
+```
+
+Start a private inspector pointed at the restored database and verify an environment, its endpoint URL, event downloads and delivery attempts. Also check that a scoped member can see only the expected environment. Store operator backups as sensitive data. They contain captured requests and endpoint keys. The local rehearsal uses only synthetic data.
 
 ## Public demo
 

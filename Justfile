@@ -35,6 +35,10 @@ dev:
 migrate:
     sqlx migrate run
 
+# List imported endpoints awaiting review with the trusted PostgreSQL connection.
+review-imports:
+    node tools/review_imports.mjs list
+
 # Format the Rust workspace.
 [working-directory: "backend"]
 fmt:
@@ -102,9 +106,18 @@ ci: check lint audit unused-deps doctest coverage
 _integration-build:
     cargo build --locked --bin webhook-inspector
 
+# Exercise member invitations with a verified identity fixture and PostgreSQL.
+[working-directory: "backend"]
+_integration-members:
+    cargo test --locked --bin webhook-inspector invited_first_administrator -- --ignored
+
 # Run release integration tests in an isolated schema in TEST_DATABASE_URL.
-test-integration: _integration-build
+test-integration: _integration-build _integration-members
     node tools/test_backend.mjs
+
+# Measure synthetic capture, queue and delivery latency using disposable loopback PostgreSQL.
+measure-latency: _integration-build
+    node tools/test_backend.mjs --measure-latency
 
 # Run the Next.js development server with frontend/.env.local.
 [working-directory: "frontend"]

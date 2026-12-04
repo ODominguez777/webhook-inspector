@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { empty, problem } from "@/lib/server/http";
 import {
     githubAuthClient,
+    signOutGithub,
     supabaseOperatorMode,
 } from "@/lib/server/github-auth";
 import {
@@ -21,7 +22,7 @@ export async function POST(request: NextRequest) {
     if (supabaseOperatorMode()) {
         const client = await githubAuthClient();
         if (!client) return problem(503, "Sign-out is unavailable.");
-        const { error } = await client.auth.signOut({ scope: "local" });
+        const { error } = await signOutGithub(client);
         return error ? problem(502, "Sign-out failed.") : empty();
     }
     const session = getSession(

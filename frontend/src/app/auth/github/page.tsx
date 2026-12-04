@@ -3,6 +3,7 @@ import { Brand, Method, Status } from "@/features/inspector/primitives";
 import { canOpenInspector } from "@/lib/github-auth-state";
 import {
     githubAuthClient,
+    githubEmailPasswordEnabled,
     readGithubAuthState,
 } from "@/lib/server/github-auth";
 import { GithubAuthForm } from "./form";
@@ -34,7 +35,10 @@ export default async function GithubAuthPage({
                     className="github-access-card"
                     aria-labelledby="github-auth-title"
                 >
-                    <GithubAuthForm initialState={{ ...state, error }} />
+                    <GithubAuthForm
+                        initialState={{ ...state, error }}
+                        emailPasswordEnabled={githubEmailPasswordEnabled()}
+                    />
                 </section>
                 <aside
                     className="github-access-preview"

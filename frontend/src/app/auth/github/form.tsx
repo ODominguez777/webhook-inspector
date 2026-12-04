@@ -2,6 +2,7 @@
 
 import { ArrowRight, Github, ShieldCheck } from "lucide-react";
 import Image from "next/image";
+import Link from "next/link";
 import { useActionState } from "react";
 import { ErrorMessage, Spinner } from "@/features/inspector/primitives";
 import type { GithubAuthState } from "@/lib/github-auth-state";
@@ -9,8 +10,10 @@ import { updateGithubAuth } from "./actions";
 
 export function GithubAuthForm({
     initialState,
+    emailPasswordEnabled = false,
 }: {
     initialState: GithubAuthState;
+    emailPasswordEnabled?: boolean;
 }) {
     const [state, action, pending] = useActionState(
         updateGithubAuth,
@@ -42,19 +45,35 @@ export function GithubAuthForm({
                         : "Inspector access"}
             </h1>
             <p className="github-access-intro">
-                {signedOut
-                    ? "Use GitHub to open the webhook workspaces you have access to."
-                    : verified
-                      ? "GitHub sign-in and your authenticator code have been verified."
-                      : showMfa
-                        ? "Use your authenticator app to complete two-factor verification."
-                        : "You signed in with GitHub."}
+                {emailPasswordEnabled
+                    ? signedOut
+                        ? "Sign in to the webhook workspaces you have access to."
+                        : showMfa
+                          ? "Verify with your authenticator app to finish signing in to the inspector."
+                          : verified
+                            ? "Your sign-in and authenticator code have been verified."
+                            : "You are signed in."
+                    : signedOut
+                      ? "Use GitHub to open the webhook workspaces you have access to."
+                      : verified
+                        ? "GitHub sign-in and your authenticator code have been verified."
+                        : showMfa
+                          ? "You’re signed in with GitHub. Verify with your authenticator app to finish signing in to the inspector."
+                          : "You signed in with GitHub."}
             </p>
             <form className="github-access-form" action={action}>
                 {signedOut && (
                     <span className="sr-only" role="status">
                         {pending ? "Opening GitHub…" : ""}
                     </span>
+                )}
+                {signedOut && emailPasswordEnabled && (
+                    <Link
+                        className="text-button github-access-signout"
+                        href="/auth/email"
+                    >
+                        Sign in with email
+                    </Link>
                 )}
                 {signedOut && (
                     <button

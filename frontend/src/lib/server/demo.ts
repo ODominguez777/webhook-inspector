@@ -217,6 +217,7 @@ export function inspectDemo(
     switch (route.resource) {
         case "events":
             return json({
+                next_before: null,
                 events: sampleEvents.map(({ event: entry }) => {
                     const value = event(entry);
                     return {
@@ -267,6 +268,17 @@ export function inspectDemo(
             );
         case "environments":
         case "environment":
+        case "installation":
+        case "reissue-initial-invitation":
+        case "recover-organization":
+        case "organizations":
+        case "members":
+        case "audit":
+        case "rotate-key":
+        case "member-access":
+        case "member-invitations":
+        case "revoke-member-access":
+        case "accept-invitation":
             return problem(
                 403,
                 "Environment settings are unavailable in the demo.",
