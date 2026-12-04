@@ -9,6 +9,8 @@ import {
 import { pendingInvitation } from "@/lib/server/invitation";
 import { InvitationForm } from "./form";
 
+export const dynamic = "force-dynamic";
+
 export default async function InvitePage({
     searchParams,
 }: {
