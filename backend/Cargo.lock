@@ -1947,7 +1947,7 @@ dependencies = [
 name = "webhook-infra"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "reqwest",
  "serde_json",
@@ -1963,7 +1963,7 @@ name = "webhook-server"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "dotenvy",
  "hex",
  "hmac",
