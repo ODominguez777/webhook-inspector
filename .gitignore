@@ -5,3 +5,10 @@
 !/.env.compose.example
 !/.env.demo.example
 !/.env.beta.example
+
+# Installed copies of skills pinned in skills-lock.json
+/.agents/skills/design-taste-frontend/
+/.agents/skills/supabase/
+
+# Local Codex chat attachments
+/.codex-attachments/
