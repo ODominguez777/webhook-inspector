@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { CreateOrganization } from "./create-organization";
+import { OwnerOrganizations } from "./owner-organizations";
 
 vi.mock("./dialog", () => ({
     Dialog: ({ title, children }: { title: string; children: ReactNode }) => (
@@ -105,5 +106,84 @@ it("requires the owner's confirmation and reason before issuing a recovery invit
                 representative_authorized: true,
             }),
         }),
+    );
+});
+
+it("opens a replacement for the selected organization with its current recipient", async () => {
+    const fetch = vi.fn(async () =>
+        Response.json({ invitation_token: "e".repeat(64) }, { status: 201 }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const props = {
+        invitationEmailEnabled: false,
+        onClose: () => {},
+        onExpired: () => {},
+        reissueOrganization: { name: "Pilot", email: "admin@example.test" },
+    };
+    render(<CreateOrganization {...props} />);
+    const name = screen.getByLabelText<HTMLInputElement>("Organization name");
+    expect(name.value).toBe("Pilot");
+    expect(name.readOnly).toBe(true);
+    expect(
+        screen.getByLabelText<HTMLInputElement>("First administrator’s email")
+            .value,
+    ).toBe("admin@example.test");
+    fireEvent.click(
+        screen.getByRole("button", { name: "Create replacement link" }),
+    );
+    await screen.findByRole("textbox", { name: "Invitation link" });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+        "/api/installation/reissue-initial-invitation",
+        expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+                name: "Pilot",
+                email: "admin@example.test",
+            }),
+        }),
+    );
+});
+
+it("shows the owner's organization states and opens reissue for the pending row", async () => {
+    const fetch = vi.fn(async () =>
+        Response.json([
+            {
+                id: "pending",
+                name: "Pilot",
+                has_administrator: false,
+                invitation_pending: true,
+                reissue_email: "admin@example.test",
+            },
+            {
+                id: "assigned",
+                name: "Active team",
+                has_administrator: true,
+                invitation_pending: false,
+                reissue_email: null,
+            },
+        ]),
+    );
+    vi.stubGlobal("fetch", fetch);
+    render(
+        <OwnerOrganizations
+            invitationEmailEnabled={false}
+            onClose={() => {}}
+            onExpired={() => {}}
+        />,
+    );
+    expect(await screen.findByText("Invitation pending")).toBeDefined();
+    expect(screen.getByText("Administrator assigned")).toBeDefined();
+    expect(
+        screen.getAllByRole("button", { name: /reissue link/i }),
+    ).toHaveLength(1);
+    fireEvent.click(
+        screen.getByRole("button", { name: "Reissue link for Pilot" }),
+    );
+    expect(
+        screen.getByLabelText<HTMLInputElement>("Organization name").value,
+    ).toBe("Pilot");
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+        "/api/installation/organizations",
+        expect.objectContaining({ cache: "no-store" }),
     );
 });

@@ -2,6 +2,7 @@
 
 import {
     Beaker,
+    Bell,
     Building2,
     ChevronRight,
     Inbox,
@@ -22,7 +23,6 @@ import {
 } from "react";
 import { type Endpoint, eventUrl, uuidPattern } from "@/lib/contracts";
 import { errorMessage, request } from "./api";
-import { CreateOrganization } from "./create-organization";
 import { useResource } from "./data";
 import { Detail } from "./detail";
 import { EnvironmentFilter } from "./environment-filter";
@@ -34,6 +34,8 @@ import {
     useEventHistory,
 } from "./event-history";
 import { OrganizationMembers } from "./members";
+import { NotificationSettings } from "./notifications";
+import { OwnerOrganizations } from "./owner-organizations";
 import {
     Brand,
     Empty,
@@ -68,12 +70,14 @@ export function Inspector({
     demo,
     individual,
     invitationEmailEnabled,
+    notificationsEnabled,
     canSetUpEmailLogin,
     webhookBase,
 }: {
     demo: boolean;
     individual: boolean;
     invitationEmailEnabled: boolean;
+    notificationsEnabled: boolean;
     canSetUpEmailLogin: boolean;
     webhookBase: string;
 }) {
@@ -143,7 +147,8 @@ export function Inspector({
     const [projectsDialog, setProjectsDialog] = useState<{
         startCreating: boolean;
     } | null>(null);
-    const [creatingOrganization, setCreatingOrganization] = useState(false);
+    const [showOrganizations, setShowOrganizations] = useState(false);
+    const [showNotifications, setShowNotifications] = useState(false);
     const [managingMembers, setManagingMembers] = useState(false);
     const [configRevision, setConfigRevision] = useState(0);
     const [loggingOut, setLoggingOut] = useState(false);
@@ -273,14 +278,12 @@ export function Inspector({
                                 <button
                                     type="button"
                                     className="button header-button"
-                                    aria-label="New organization"
-                                    title="New organization"
-                                    onClick={() =>
-                                        setCreatingOrganization(true)
-                                    }
+                                    aria-label="Organizations"
+                                    title="Organizations"
+                                    onClick={() => setShowOrganizations(true)}
                                 >
                                     <Building2 size={16} aria-hidden="true" />{" "}
-                                    <span>New organization</span>
+                                    <span>Organizations</span>
                                 </button>
                             )}
                             <button
@@ -295,6 +298,17 @@ export function Inspector({
                                 <Settings2 size={16} aria-hidden="true" />{" "}
                                 <span>Endpoint settings</span>
                             </button>
+                            {notificationsEnabled && (
+                                <button
+                                    type="button"
+                                    className="icon-button"
+                                    aria-label="Phone notifications"
+                                    title="Phone notifications"
+                                    onClick={() => setShowNotifications(true)}
+                                >
+                                    <Bell size={18} aria-hidden="true" />
+                                </button>
+                            )}
                             <button
                                 type="button"
                                 className="icon-button logout-button"
@@ -603,6 +617,11 @@ export function Inspector({
                             onReplay={events.refresh}
                             onExpired={expire}
                             onSettings={openSettings}
+                            onPhoneNotifications={
+                                notificationsEnabled
+                                    ? () => setShowNotifications(true)
+                                    : undefined
+                            }
                         />
                     ) : events.data ? (
                         <Empty
@@ -640,6 +659,12 @@ export function Inspector({
                     )}
                 </main>
             </div>
+            {showNotifications && notificationsEnabled && (
+                <NotificationSettings
+                    onClose={() => setShowNotifications(false)}
+                    onExpired={expire}
+                />
+            )}
             {settings && !demo && (
                 <Settings
                     endpointId={settings.id}
@@ -667,13 +692,14 @@ export function Inspector({
                     onExpired={expire}
                 />
             )}
-            {creatingOrganization && (
-                <CreateOrganization
-                    invitationEmailEnabled={invitationEmailEnabled}
-                    onClose={() => setCreatingOrganization(false)}
-                    onExpired={expire}
-                />
-            )}
+            {showOrganizations &&
+                installation.data?.can_create_organization && (
+                    <OwnerOrganizations
+                        invitationEmailEnabled={invitationEmailEnabled}
+                        onClose={() => setShowOrganizations(false)}
+                        onExpired={expire}
+                    />
+                )}
             {managingMembers && manageableOrganizations.length > 0 && (
                 <OrganizationMembers
                     invitationEmailEnabled={invitationEmailEnabled}

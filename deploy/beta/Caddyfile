@@ -1,0 +1,52 @@
+{
+	admin off
+	auto_https disable_redirects
+	email {$BETA_ACME_EMAIL}
+	default_sni {$BETA_TLS_DEFAULT_NAME}
+	# Runtime HTTP errors can include request URLs. Access logs are also disabled.
+	log default {
+		exclude http.log.error
+	}
+}
+
+http:// {
+	respond 404
+}
+
+(public_tls) {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			profile shortlived
+			disable_tlsalpn_challenge
+		}
+	}
+}
+
+{$APP_ORIGIN} {
+	import public_tls
+	header Referrer-Policy no-referrer
+	@capture path_regexp capture ^/webhooks/[0-9a-f]{64}$
+	route {
+		handle @capture {
+			reverse_proxy backend:3001
+		}
+		handle /webhooks/* {
+			respond 404
+		}
+		handle {
+			reverse_proxy frontend:3000 {
+				header_up X-Real-IP {remote_host}
+			}
+		}
+	}
+}
+
+{$WEBHOOK_NTFY_PRIVATE_ORIGIN} {
+	import public_tls
+	reverse_proxy ntfy:8080 {
+		# Cookies are scoped by host, including when the two origins use different ports.
+		header_up -Cookie
+		header_down -Set-Cookie
+	}
+}

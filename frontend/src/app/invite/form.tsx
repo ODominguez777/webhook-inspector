@@ -51,7 +51,7 @@ export function InvitationForm({
                     value="switch"
                     disabled={pending}
                 >
-                    Sign in with a different GitHub account
+                    Choose another GitHub account
                 </button>
             )}
             {ready && (

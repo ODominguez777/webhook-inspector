@@ -1,0 +1,104 @@
+name: webhook-inspector-beta
+
+services:
+  migrate:
+    image: webhook-inspector-backend:beta
+
+  backend:
+    image: webhook-inspector-backend:beta
+    ports: !reset []
+    networks: [app, data, notifications, replay]
+    environment:
+      SUPABASE_URL: ${SUPABASE_URL:?Set the Supabase project URL}
+      SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:?Set the Supabase publishable key}
+      SUPABASE_EMAIL_PASSWORD_ENABLED: "false"
+      WEBHOOK_GITHUB_SIGNING_KEY: ${WEBHOOK_GITHUB_SIGNING_KEY:?Set the GitHub signing master key}
+      WEBHOOK_NTFY_PRIVATE_ORIGIN: ${WEBHOOK_NTFY_PRIVATE_ORIGIN:?Set the public ntfy HTTPS origin}
+      WEBHOOK_NTFY_PRIVATE_PUBLISH_URL: http://ntfy:8080
+      # Provision the token after starting ntfy alone. Axum requires it in private mode.
+      WEBHOOK_NTFY_PRIVATE_TOKEN: ${WEBHOOK_NTFY_PRIVATE_TOKEN:-}
+
+  frontend:
+    image: webhook-inspector-frontend:beta
+    ports: !reset []
+    environment:
+      APP_ORIGIN: ${APP_ORIGIN:?Set the inspector HTTPS origin}
+      PUBLIC_WEBHOOK_BASE_URL: ${APP_ORIGIN}
+      ALLOW_INSECURE_HTTP: "false"
+      TRUST_PROXY_CLIENT_IP: "true"
+      OPERATOR_AUTH: supabase
+      SUPABASE_EMAIL_PASSWORD_ENABLED: "false"
+      SUPABASE_NTFY_ENABLED: "true"
+      RESEND_API_KEY: ""
+      RESEND_INVITATION_FROM: ""
+      RESEND_INVITATION_TEMPLATE_ID: ""
+
+  proxy:
+    image: caddy:2.11.7-alpine
+    entrypoint: ["/bin/sh", "/etc/caddy/proxy-start.sh"]
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    environment:
+      APP_ORIGIN: ${APP_ORIGIN:?Set the inspector HTTPS origin}
+      WEBHOOK_NTFY_PRIVATE_ORIGIN: ${WEBHOOK_NTFY_PRIVATE_ORIGIN:?Set the public ntfy HTTPS origin}
+      BETA_ACME_EMAIL: ${BETA_ACME_EMAIL:?Set an ACME contact address}
+    ports:
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
+      - "0.0.0.0:8443:8443"
+    volumes:
+      - ./deploy/beta/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/beta/proxy-start.sh:/etc/caddy/proxy-start.sh:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [app, notifications]
+    restart: unless-stopped
+
+  ntfy:
+    image: binwiederhier/ntfy:v2.38.3
+    command: ["serve"]
+    environment:
+      NTFY_BASE_URL: ${WEBHOOK_NTFY_PRIVATE_ORIGIN:?Set the public ntfy HTTPS origin}
+      NTFY_LISTEN_HTTP: :8080
+      NTFY_AUTH_FILE: /var/cache/ntfy/user.db
+      NTFY_AUTH_DEFAULT_ACCESS: deny-all
+      NTFY_CACHE_FILE: /var/cache/ntfy/cache.db
+      NTFY_CACHE_DURATION: 12h
+      NTFY_BEHIND_PROXY: "true"
+      NTFY_WEB_ROOT: disable
+      NTFY_ENABLE_SIGNUP: "false"
+      NTFY_UPSTREAM_BASE_URL: ${BETA_NTFY_IOS_RELAY:-}
+      NTFY_LOG_LEVEL: warn
+    volumes:
+      - ntfy_data:/var/cache/ntfy
+    networks: [notifications, ntfy_egress]
+    restart: unless-stopped
+
+  replay-sink:
+    image: node:22.23.4-bookworm-slim
+    profiles: [replay-check]
+    command: ["node", "/run/replay-sink.mjs"]
+    user: node
+    volumes:
+      - ./deploy/beta/replay-sink.mjs:/run/replay-sink.mjs:ro
+    networks: [replay]
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:
+  ntfy_data:
+
+networks:
+  app:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: whi-beta-app
+  notifications:
+    internal: true
+  ntfy_egress:
+    enable_ipv6: false
+    internal: ${BETA_NTFY_NETWORK_INTERNAL:-true}
+    driver_opts:
+      com.docker.network.bridge.name: whi-beta-ntfy
+  replay:
+    internal: true

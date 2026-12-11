@@ -9,6 +9,14 @@ pub struct OrganizationInvitation {
     pub invitation_token: String,
 }
 
+pub struct OwnerOrganization {
+    pub id: Uuid,
+    pub name: String,
+    pub has_administrator: bool,
+    pub invitation_pending: bool,
+    pub reissue_email: Option<String>,
+}
+
 pub struct MemberAdministrator<'a> {
     pub issuer: &'a str,
     pub subject: Uuid,
@@ -46,6 +54,12 @@ pub trait InstallationStore: Send + Sync {
         issuer: &str,
         subject: Uuid,
     ) -> impl Future<Output = Result<bool, InstallationError>> + Send;
+
+    fn list_owner_organizations(
+        &self,
+        issuer: &str,
+        subject: Uuid,
+    ) -> impl Future<Output = Result<Vec<OwnerOrganization>, InstallationError>> + Send;
 
     fn create_organization_invitation(
         &self,

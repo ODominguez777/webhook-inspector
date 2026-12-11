@@ -1,9 +1,11 @@
 "use client";
 
-import { Braces, Download, FileText } from "lucide-react";
-import { useMemo, useState } from "react";
+import { BellPlus, Braces, Download, FileText } from "lucide-react";
+import { useId, useMemo, useRef, useState } from "react";
 import type { Payload } from "@/lib/contracts";
 import { formatJson } from "./json";
+import { notificationRuleFields } from "./notification-rule-fields";
+import { NotificationRuleForm } from "./notification-rule-form";
 import { ErrorMessage, Spinner } from "./primitives";
 
 const previewLimit = 65_536;
@@ -39,17 +41,31 @@ export function PayloadView({
     id,
     payload,
     onExpired,
+    onPhoneNotifications,
 }: {
     id: string;
     payload: Payload;
     onExpired: () => void;
+    onPhoneNotifications?: () => void;
 }) {
     const [raw, setRaw] = useState(false);
     const [downloading, setDownloading] = useState(false);
     const [downloadError, setDownloadError] = useState("");
+    const [showRule, setShowRule] = useState(false);
+    const [ruleSaved, setRuleSaved] = useState(false);
+    const ruleFormId = useId();
+    const ruleButton = useRef<HTMLButtonElement>(null);
+    const canCreateRule = Boolean(onPhoneNotifications);
     const formatted = useMemo(
         () => (payload.text !== null ? formatJson(payload.text) : null),
         [payload.text],
+    );
+    const ruleFields = useMemo(
+        () =>
+            canCreateRule && payload.kind === "text" && payload.text !== null
+                ? notificationRuleFields(payload.text)
+                : [],
+        [canCreateRule, payload.kind, payload.text],
     );
     const text = (raw ? payload.text : (formatted ?? payload.text)) ?? "";
     const lines = text.slice(0, previewLimit).split("\n", previewLines + 1);
@@ -96,20 +112,68 @@ export function PayloadView({
                                 : "Empty"}
                     </p>
                 </div>
-                <button
-                    className="button"
-                    type="button"
-                    onClick={download}
-                    disabled={downloading}
-                >
-                    {downloading ? (
-                        <Spinner />
-                    ) : (
-                        <Download size={15} aria-hidden="true" />
-                    )}{" "}
-                    Download original
-                </button>
+                <div className="payload-actions">
+                    {ruleFields.length > 0 && (
+                        <button
+                            className="button"
+                            type="button"
+                            ref={ruleButton}
+                            aria-expanded={showRule}
+                            aria-controls={showRule ? ruleFormId : undefined}
+                            onClick={() => {
+                                setRuleSaved(false);
+                                setShowRule(!showRule);
+                            }}
+                        >
+                            <BellPlus size={15} aria-hidden="true" /> Create
+                            rule from this event
+                        </button>
+                    )}
+                    <button
+                        className="button"
+                        type="button"
+                        onClick={download}
+                        disabled={downloading}
+                    >
+                        {downloading ? (
+                            <Spinner />
+                        ) : (
+                            <Download size={15} aria-hidden="true" />
+                        )}{" "}
+                        Download original
+                    </button>
+                </div>
             </div>
+            {onPhoneNotifications && showRule && ruleFields.length > 0 && (
+                <NotificationRuleForm
+                    id={ruleFormId}
+                    eventId={id}
+                    fields={ruleFields}
+                    onCancel={() => {
+                        setShowRule(false);
+                        ruleButton.current?.focus();
+                    }}
+                    onSaved={() => {
+                        setShowRule(false);
+                        setRuleSaved(true);
+                        ruleButton.current?.focus();
+                    }}
+                    onExpired={onExpired}
+                    onPhoneNotifications={onPhoneNotifications}
+                />
+            )}
+            {onPhoneNotifications && (
+                <p
+                    className={
+                        ruleSaved
+                            ? "inline-success payload-rule-success"
+                            : "sr-only"
+                    }
+                    role="status"
+                >
+                    {ruleSaved && "Notification rule saved."}
+                </p>
+            )}
             {downloadError && <ErrorMessage>{downloadError}</ErrorMessage>}
             {payload.kind === "text" ? (
                 <div className="code-viewer">

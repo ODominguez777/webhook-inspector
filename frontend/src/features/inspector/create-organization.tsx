@@ -34,15 +34,19 @@ export function CreateOrganization({
     onClose,
     onExpired,
     invitationEmailEnabled,
+    reissueOrganization,
 }: {
     onClose: () => void;
     onExpired: () => void;
     invitationEmailEnabled: boolean;
+    reissueOrganization?: { name: string; email: string };
 }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
     const [invitation, setInvitation] = useState<InvitationResult>();
-    const [mode, setMode] = useState<keyof typeof operations>("create");
+    const [mode, setMode] = useState<keyof typeof operations>(
+        reissueOrganization ? "reissue" : "create",
+    );
     const [authorized, setAuthorized] = useState(false);
     const { title, action, path } = operations[mode];
     const recovering = mode === "recover";
@@ -103,9 +107,10 @@ export function CreateOrganization({
                 >
                     {mode === "reissue" && (
                         <p className="field-hint">
-                            Enter the existing organization’s name and the
-                            verified email of its first administrator. A new
-                            link replaces the previous one.
+                            {reissueOrganization
+                                ? "Check the administrator’s email before replacing this invitation."
+                                : "Enter the organization’s name and the verified email of its first administrator."}{" "}
+                            A new link replaces the previous one.
                         </p>
                     )}
                     {recovering && (
@@ -122,6 +127,8 @@ export function CreateOrganization({
                         <input
                             id="new-organization-name"
                             name="name"
+                            defaultValue={reissueOrganization?.name}
+                            readOnly={Boolean(reissueOrganization)}
                             required
                             maxLength={100}
                             autoComplete="off"
@@ -137,6 +144,7 @@ export function CreateOrganization({
                             id="new-organization-email"
                             name="email"
                             type="email"
+                            defaultValue={reissueOrganization?.email}
                             required
                             maxLength={254}
                             autoComplete="off"
@@ -211,6 +219,15 @@ export function CreateOrganization({
                                     Recover an administrator
                                 </button>
                             </>
+                        ) : reissueOrganization ? (
+                            <button
+                                type="button"
+                                className="text-button"
+                                disabled={busy}
+                                onClick={onClose}
+                            >
+                                Cancel
+                            </button>
                         ) : (
                             <button
                                 type="button"

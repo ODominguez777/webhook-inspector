@@ -1,5 +1,8 @@
 # Deployment
 
+For a private deployment with GitHub signatures, Supabase sign-in and private
+phone notifications, use the [Oracle beta guide](oracle-beta.md).
+
 ## Self-hosted operator app
 
 1. Copy `.env.compose.example` to `.env.compose`. Generate separate secrets for the database administrator, migration role, application role, API token, operator login, and session signing. Use hexadecimal database passwords because Compose inserts them into PostgreSQL URLs. For the API token, use exactly 64 hexadecimal characters. Use a session secret of at least 32 characters.

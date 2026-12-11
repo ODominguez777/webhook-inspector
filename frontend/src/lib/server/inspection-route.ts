@@ -1,5 +1,12 @@
 import "server-only";
 import { uuidPattern } from "@/lib/contracts";
+import {
+    isNotificationRuleMessage,
+    isNotificationRuleScalar,
+    isNotificationRuleSegment,
+    notificationEvents,
+    pairingCodePattern,
+} from "@/lib/notifications";
 import { recoveryReasons } from "@/lib/recovery-reasons";
 import { attachment, empty, field, problem, readJson } from "./http";
 import { invitationTokenPattern } from "./invitation";
@@ -27,6 +34,10 @@ type InspectionRoute = {
         | "member-invitations"
         | "revoke-member-access"
         | "accept-invitation"
+        | "notifications"
+        | "notification-rules"
+        | "create-notification-rule"
+        | "update-notification-rule"
         | "destination";
     id?: string;
 };
@@ -45,10 +56,21 @@ export function inspectionRoute(
         if (collection === "events" && method === "GET")
             return { path, resource: "events" };
         if (method === "GET" || method === "POST") {
-            if (collection === "endpoints" || collection === "environments")
+            if (
+                collection === "endpoints" ||
+                collection === "environments" ||
+                collection === "notifications"
+            )
                 return { path, resource: collection };
         }
     }
+    if (
+        segments.length === 2 &&
+        collection === "installation" &&
+        id === "organizations" &&
+        method === "GET"
+    )
+        return { path, resource: "installation" };
     if (
         segments.length === 2 &&
         collection === "installation" &&
@@ -70,6 +92,16 @@ export function inspectionRoute(
         method === "POST"
     )
         return { path, resource: "accept-invitation" };
+    if (collection === "notifications" && id === "rules") {
+        if (segments.length === 2 && method === "GET")
+            return { path, resource: "notification-rules" };
+        if (
+            segments.length === 3 &&
+            method === "PUT" &&
+            uuidPattern.test(action)
+        )
+            return { path, resource: "update-notification-rule" };
+    }
     if (!uuidPattern.test(id)) return null;
     if (collection === "organizations") {
         if (segments.length === 3) {
@@ -112,6 +144,8 @@ export function inspectionRoute(
             }
             if (method === "POST" && action === "replay")
                 return { path, resource: "replay", id };
+            if (method === "POST" && action === "notification-rules")
+                return { path, resource: "create-notification-rule", id };
         }
     }
     if (collection === "endpoints" && segments.length === 3) {
@@ -132,6 +166,52 @@ export async function mutationBody(
     if (request.method === "GET" || route.resource === "revoke-member-access")
         return;
     const data = await readJson(request);
+    if (route.resource === "notifications") {
+        const action = field(data, "action");
+        if (
+            action === "create" ||
+            action === "send_code" ||
+            action === "disconnect"
+        )
+            return { action };
+        if (action === "confirm") {
+            const code = field(data, "code");
+            if (typeof code === "string" && pairingCodePattern.test(code))
+                return { action, code };
+        }
+        if (action === "save") {
+            const events = field(data, "events");
+            if (
+                Array.isArray(events) &&
+                events.length <= notificationEvents.length &&
+                new Set(events).size === events.length &&
+                events.every((event) =>
+                    notificationEvents.some(([key]) => key === event),
+                )
+            )
+                return { action, events };
+        }
+        throw new Error("Invalid notification request");
+    }
+    if (route.resource === "create-notification-rule") {
+        const path = field(data, "path");
+        const expected = field(data, "expected");
+        const message = field(data, "message");
+        if (
+            Array.isArray(path) &&
+            path.length >= 1 &&
+            path.length <= 8 &&
+            path.every(isNotificationRuleSegment) &&
+            isNotificationRuleScalar(expected) &&
+            typeof message === "string" &&
+            isNotificationRuleMessage(message.trim())
+        )
+            return { path, expected, message: message.trim() };
+    }
+    if (route.resource === "update-notification-rule") {
+        const enabled = field(data, "enabled");
+        if (typeof enabled === "boolean") return { enabled };
+    }
     if (route.resource === "rotate-key") {
         const key = field(data, "current_key");
         if (typeof key === "string" && key.length > 0 && key.length <= 1024)
@@ -360,6 +440,42 @@ export async function proxyInspection(
         });
         if (!upstream.ok) {
             await upstream.body?.cancel();
+            if (route.resource === "notifications") {
+                if (upstream.status === 404)
+                    return problem(404, "Phone notifications are unavailable.");
+                if (upstream.status === 400 && data?.action === "confirm")
+                    return problem(
+                        400,
+                        "The pairing code is invalid or expired. Check it or request a new code.",
+                    );
+                if (upstream.status === 503 && data?.action === "send_code")
+                    return problem(
+                        503,
+                        "ntfy could not send the pairing code. Try again.",
+                    );
+            }
+            if (route.resource === "create-notification-rule") {
+                if (upstream.status === 409)
+                    return problem(
+                        409,
+                        "Pair your phone in Phone notifications before saving a rule.",
+                    );
+                if (upstream.status === 400)
+                    return problem(
+                        400,
+                        "Check the selected JSON field, exact value, and notification message.",
+                    );
+                if (upstream.status === 404)
+                    return problem(
+                        404,
+                        "This event is unavailable for notification rules.",
+                    );
+            }
+            if (
+                route.resource === "notification-rules" &&
+                upstream.status === 404
+            )
+                return problem(404, "Phone notifications are unavailable.");
             if (route.resource === "rotate-key" && upstream.status === 404) {
                 return problem(
                     404,

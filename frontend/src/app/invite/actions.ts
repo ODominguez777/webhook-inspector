@@ -3,7 +3,6 @@
 import { redirect } from "next/navigation";
 import {
     githubAuthClient,
-    signOutGithub,
     startGithubSignIn,
     supabaseOperatorMode,
 } from "@/lib/server/github-auth";
@@ -41,15 +40,12 @@ export async function continueInvitation(
 
     const client = await githubAuthClient();
     if (!client) return { error: "GitHub sign-in is unavailable." };
-    if (action === "login") {
-        const { url, error } = await startGithubSignIn(client);
+    if (action === "login" || action === "switch") {
+        const { url, error } = await startGithubSignIn(client, {
+            chooseAccount: true,
+        });
         if (!url) return { error };
         redirect(url);
-    }
-    if (action === "switch") {
-        const { error } = await signOutGithub(client);
-        if (error) return { error: "Could not switch accounts. Try again." };
-        redirect("/invite");
     }
     if (action !== "accept")
         return { error: "Open the invitation link again." };

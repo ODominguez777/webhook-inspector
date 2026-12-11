@@ -87,3 +87,73 @@ it("validates and forwards organization and project history filters", async () =
     ).toBe(400);
     expect(requests).toHaveLength(1);
 });
+
+it("allows only GET and validated notification actions at the personal settings path", async () => {
+    const path = ["notifications"];
+    expect(inspectionRoute(path, "GET")).toMatchObject({
+        resource: "notifications",
+    });
+    expect(inspectionRoute(path, "PUT")).toBeNull();
+    expect(inspectionRoute([...path, "anything"], "POST")).toBeNull();
+    const route = inspectionRoute(path, "POST");
+    if (!route) throw new Error("Missing notifications route");
+
+    function submit(data: unknown) {
+        return mutationBody(
+            new Request("http://localhost/api/notifications", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(data),
+            }),
+            route!,
+        );
+    }
+
+    await expect(
+        submit({ action: "create", topic: "other", user_id: member }),
+    ).resolves.toEqual({ action: "create" });
+    await expect(
+        submit({ action: "confirm", code: "a1B2c3D4" }),
+    ).resolves.toEqual({ action: "confirm", code: "a1B2c3D4" });
+    await expect(submit({ action: "save", events: [] })).resolves.toEqual({
+        action: "save",
+        events: [],
+    });
+    await expect(
+        submit({
+            action: "save",
+            events: ["github_pr_opened", "gitlab_mr_merged"],
+        }),
+    ).resolves.toEqual({
+        action: "save",
+        events: ["github_pr_opened", "gitlab_mr_merged"],
+    });
+    for (const body of [
+        { action: "confirm", code: "not-hex!" },
+        { action: "save", events: ["other"] },
+        { action: "save", events: ["github_pr_opened", "github_pr_opened"] },
+        { action: "unknown" },
+    ]) {
+        await expect(submit(body)).rejects.toThrow();
+    }
+});
+
+it("preserves the notification upstream failure status without exposing the response body", async () => {
+    vi.stubEnv("BACKEND_URL", "http://fixture");
+    vi.stubEnv("OPERATOR_API_TOKEN", "fixture-token");
+    vi.stubGlobal("fetch", async () =>
+        Response.json({ message: "private detail" }, { status: 503 }),
+    );
+    const route = inspectionRoute(["notifications"], "POST");
+    if (!route) throw new Error("Missing notifications route");
+    const response = await proxyInspection(
+        { method: "POST", url: "http://localhost/api/notifications" },
+        route,
+        { action: "send_code" },
+        "fixture-session",
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+        message: "ntfy could not send the pairing code. Try again.",
+    });
+});
